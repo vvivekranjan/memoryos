@@ -137,7 +137,14 @@ class ContextBuilder:
           [metadata={...}]        — when include_metadata=True and trace metadata present
         """
         lines: list[str] = []
-        lines.append(f"[Memory {index}]")
+        header = f"[Memory {index}"
+        memory_id = getattr(memory, "memory_id", None)
+        if memory_id:
+            header += f" | id={memory_id}"
+        source = getattr(memory, "source", None)
+        if source:
+            header += f" | source={source}"
+        lines.append(header + "]")
         lines.append(getattr(memory, "content", ""))
 
         if self.include_scores:

@@ -31,11 +31,12 @@ def make_fake_memory_result(channel: str, rank: int, score: float = 0.8, mid=Non
 
 
 def test_rrf_score_calculation():
-    score_top1 = calculate_rrf_score({"vector": 1}, k=60)
+    weights = {"vector": 0.7, "graph": 0.3}
+    score_top1 = calculate_rrf_score({"vector": 1}, weights=weights, k=60)
     assert score_top1 == pytest.approx(0.7 * (1.0 / 61), rel=1e-4)
 
     # Item present in both vector (rank 1) and graph (rank 2)
-    score_dual = calculate_rrf_score({"vector": 1, "graph": 2}, k=60)
+    score_dual = calculate_rrf_score({"vector": 1, "graph": 2}, weights=weights, k=60)
     expected = (0.7 * (1.0 / 61)) + (0.3 * (1.0 / 62))
     assert score_dual == pytest.approx(expected, rel=1e-4)
 

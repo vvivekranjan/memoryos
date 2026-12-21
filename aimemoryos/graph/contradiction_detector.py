@@ -1,60 +1,55 @@
+"""
+Contradiction detection between structured facts.
+
+Two ACTIVE facts contradict when they share the same subject and relation,
+the relation is single-valued (a price, a deadline, a headcount; not a
+skill or a service, where many values are normal), their validity periods
+overlap, and their values are not equivalent after normalisation.
+
+Contradictions are flagged, never auto-resolved: both facts stay ACTIVE and
+the conflict is surfaced to the AI CEO and to a human, who decides which
+fact is right (resolve via MemoryClient.resolve_contradiction()).
+"""
+
 from __future__ import annotations
 
-import uuid
 import logging
-
+import uuid
 from datetime import datetime, timezone
 from itertools import combinations
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
+
+from aimemoryos.facts.normalize import normalize_entity, normalize_relation, parse_value, values_equivalent
+
+if TYPE_CHECKING:
+    from aimemoryos.graph.ontology import FalkorDBStore
+    from aimemoryos.storage.duckdb_store import DuckDBStore
 
 logger = logging.getLogger(__name__)
 
-from aimemoryos.graph.ontology import FalkorDBStore
-from aimemoryos.storage.duckdb_store import DuckDBStore
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-#: Minimum score threshold to emit a ContradictionEvent.
-#: Below this threshold the objects are considered close enough variants,
-#: not a true contradiction (e.g. minor paraphrase differences).
+#: Minimum severity to report. Severity = the lower of the two confidences,
+#: so a contradiction between two confident facts is the most severe.
 CONTRADICTION_SCORE_GATE: float = 0.05
-
-#: Lifecycle state that must be present on both memories for contradiction
-#: detection to apply. Archived/pruned memories are excluded.
 ACTIVE_STATE: str = "ACTIVE"
+
+#: Relations where several values at once are normal. Everything else is
+#: treated as single-valued (a conflict is reported if values differ): when
+#: in doubt, flag it for a human rather than miss it.
+MULTI_VALUED_RELATIONS: frozenset[str] = frozenset(
+    {
+        "offers_service", "has_skill", "uses_technology", "certification", "client_of", "has_client",
+        "located_in", "has_office_in", "speaks_language", "industry", "requires", "member", "has_member",
+        "partner_of", "practice_area", "supports_platform", "integrates_with", "includes",
+    }
+)
 
 
 class ContradictionResult:
-    """
-    Output record for a single detected contradiction.
-
-    Attributes
-    ----------
-    event_id      : UUID string — FalkorDB ContradictionEvent primary key
-    memory_id_a   : first SemanticMemory (higher confidence = "winner")
-    memory_id_b   : second SemanticMemory (lower confidence = flagged)
-    entity        : normalised subject entity string
-    relation      : SPO predicate
-    object_a      : object_value from memory_a
-    object_b      : object_value from memory_b
-    score         : 1.0 - max(conf_a, conf_b); higher → stronger conflict
-    resolved      : always False at creation; set True by consolidator/feedback
-    created_at    : ISO-8601 UTC string
-    """
+    """One detected contradiction. memory_id_a is the suggested winner."""
 
     __slots__ = (
-        "event_id",
-        "memory_id_a",
-        "memory_id_b",
-        "entity",
-        "relation",
-        "object_a",
-        "object_b",
-        "score",
-        "resolved",
-        "created_at",
+        "event_id", "memory_id_a", "memory_id_b", "entity", "relation",
+        "object_a", "object_b", "score", "reason", "resolved", "created_at",
     )
 
     def __init__(
@@ -66,6 +61,7 @@ class ContradictionResult:
         object_a: str,
         object_b: str,
         score: float,
+        reason: str = "",
     ) -> None:
         self.event_id = str(uuid.uuid4())
         self.memory_id_a = memory_id_a
@@ -75,8 +71,13 @@ class ContradictionResult:
         self.object_a = object_a
         self.object_b = object_b
         self.score = round(score, 6)
+        self.reason = reason
         self.resolved = False
         self.created_at = datetime.now(timezone.utc).isoformat()
+
+    @property
+    def severity(self) -> float:
+        return self.score
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,158 +89,170 @@ class ContradictionResult:
             "object_a": self.object_a,
             "object_b": self.object_b,
             "score": self.score,
+            "severity": self.score,
+            "reason": self.reason,
             "resolved": self.resolved,
             "created_at": self.created_at,
         }
 
 
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
 def _normalise(value: str | None) -> str:
-    """Lowercase + strip whitespace. Empty string on None."""
-    if not value:
-        return ""
-    return value.strip().lower()
+    return value.strip().lower() if value else ""
+
+
+def _meta(memory: Any) -> dict[str, Any]:
+    return getattr(memory, "metadata", None) or {}
 
 
 def _is_active(memory: Any) -> bool:
-    """True when lifecycle_state is ACTIVE or absent (M1 memories have no state)."""
     state = getattr(memory, "lifecycle_state", ACTIVE_STATE)
     if state is None:
         return True
-    return str(state).upper() == ACTIVE_STATE
+    return str(getattr(state, "value", state)).upper() == ACTIVE_STATE
 
 
 def _spo(memory: Any) -> tuple[str, str, str]:
-    """Return (entity, relation, object_value) normalised triple."""
+    """(entity_key, relation, object) normalised."""
+    entity = getattr(memory, "entity", None) or ""
+    relation = getattr(memory, "relation", None) or ""
     return (
-        _normalise(getattr(memory, "entity", None)),
-        _normalise(getattr(memory, "relation", None)),
+        _meta(memory).get("entity_key") or (normalize_entity(entity) if entity.strip() else ""),
+        normalize_relation(relation) if relation.strip() else "",
         _normalise(getattr(memory, "object_value", None)),
     )
 
 
 def _confidence(memory: Any) -> float:
-    """Extract confidence float; default 1.0 if absent."""
-    raw = getattr(memory, "confidence", 1.0)
     try:
-        return float(raw)
+        return max(0.0, min(1.0, float(getattr(memory, "confidence", 1.0))))
     except (TypeError, ValueError):
         return 1.0
 
 
 def _contradiction_score(conf_a: float, conf_b: float) -> float:
-    """
-    Contradiction score = 1.0 - max(confidence_a, confidence_b).
+    """Severity of a conflict: high only when BOTH sides are confident."""
+    return min(conf_a, conf_b)
 
-    A higher confidence in at least one memory lowers the score because
-    the system has a strong prior that one version is correct. Low
-    confidence in both raises the score, signalling genuine ambiguity.
-    """
-    return 1.0 - max(conf_a, conf_b)
+
+def _cardinality(memory: Any, relation: str) -> str:
+    explicit = _meta(memory).get("cardinality")
+    if explicit in ("single", "multi"):
+        return explicit
+    return "multi" if relation in MULTI_VALUED_RELATIONS else "single"
+
+
+def _periods_overlap(a: Any, b: Any) -> bool:
+    """Facts valid in non-overlapping periods (an old price and a new price) do not conflict."""
+    a_from, a_to = _meta(a).get("valid_from"), _meta(a).get("valid_to")
+    b_from, b_to = _meta(b).get("valid_from"), _meta(b).get("valid_to")
+    if a_to and b_from and str(a_to) < str(b_from):
+        return False
+    if b_to and a_from and str(b_to) < str(a_from):
+        return False
+    return True
+
+
+def _winner_key(memory: Any) -> tuple:
+    created = getattr(memory, "created_at", None)
+    return (
+        str(_meta(memory).get("valid_from") or ""),
+        _confidence(memory),
+        created.isoformat() if isinstance(created, datetime) else str(created or ""),
+    )
+
+
+def _value_of(memory: Any):
+    return parse_value(str(getattr(memory, "object_value", "")), _meta(memory).get("value_type"))
 
 
 # ---------------------------------------------------------------------------
-# Core detection logic
+# detection
 # ---------------------------------------------------------------------------
 
 
-def _find_contradictions(
-    memories: Sequence[Any],
-) -> list[ContradictionResult]:
-    """
-    Find all pairwise contradictions in a sequence of SemanticMemory objects.
+def _conflict_between(mem_a: Any, mem_b: Any) -> ContradictionResult | None:
+    if not (_is_active(mem_a) and _is_active(mem_b)):
+        return None
+    entity_a, relation_a, _ = _spo(mem_a)
+    entity_b, relation_b, _ = _spo(mem_b)
+    if not entity_a or not relation_a or (entity_a, relation_a) != (entity_b, relation_b):
+        return None
+    if "multi" in (_cardinality(mem_a, relation_a), _cardinality(mem_b, relation_b)):
+        return None
+    if not _periods_overlap(mem_a, mem_b):
+        return None
 
-    A contradiction is defined as two memories that share the same
-    (entity, relation) pair but have different object_value strings,
-    both in ACTIVE lifecycle state, with a score above CONTRADICTION_SCORE_GATE.
+    value_a, value_b = _value_of(mem_a), _value_of(mem_b)
+    if values_equivalent(value_a, value_b):
+        return None
 
-    Returns a deduplicated list of ContradictionResult objects.
-    Already-seen (memory_id_a, memory_id_b) pairs are skipped to prevent
-    duplicate ContradictionEvent nodes when called multiple times across
-    reflection cycles.
-    """
+    score = _contradiction_score(_confidence(mem_a), _confidence(mem_b))
+    if score < CONTRADICTION_SCORE_GATE:
+        return None
+
+    winner, loser = (mem_a, mem_b) if _winner_key(mem_a) >= _winner_key(mem_b) else (mem_b, mem_a)
+    w_val, l_val = (value_a, value_b) if winner is mem_a else (value_b, value_a)
+    reason = (
+        f"Different values for '{relation_a}' of '{getattr(mem_a, 'entity', entity_a)}': "
+        f"{getattr(winner, 'object_value', '')} vs {getattr(loser, 'object_value', '')}"
+    )
+    if w_val.kind == l_val.kind and w_val.number is not None and l_val.number is not None and w_val.unit == l_val.unit:
+        base = max(abs(w_val.number), abs(l_val.number), 1e-9)
+        reason += f" ({abs(w_val.number - l_val.number) / base:.0%} apart)"
+    return ContradictionResult(
+        memory_id_a=str(getattr(winner, "memory_id", "")),
+        memory_id_b=str(getattr(loser, "memory_id", "")),
+        entity=entity_a,
+        relation=relation_a,
+        object_a=_normalise(getattr(winner, "object_value", None)),
+        object_b=_normalise(getattr(loser, "object_value", None)),
+        score=score,
+        reason=reason,
+    )
+
+
+def _find_contradictions(memories: Sequence[Any]) -> list[ContradictionResult]:
+    """All pairwise contradictions in a set of facts (each pair reported once)."""
     results: list[ContradictionResult] = []
-    seen_pairs: set[frozenset[str]] = set()
-
+    seen: set[frozenset[str]] = set()
     for mem_a, mem_b in combinations(memories, 2):
-        if not (_is_active(mem_a) and _is_active(mem_b)):
+        pair = frozenset({str(getattr(mem_a, "memory_id", "")), str(getattr(mem_b, "memory_id", ""))})
+        if pair in seen:
             continue
-
-        entity_a, relation_a, object_a = _spo(mem_a)
-        entity_b, relation_b, object_b = _spo(mem_b)
-
-        # Must share entity and relation but differ on object_value.
-        if not entity_a or not relation_a:
-            continue
-        if entity_a != entity_b or relation_a != relation_b:
-            continue
-        if object_a == object_b:
-            continue  # Identical objects — no contradiction.
-
-        id_a = str(getattr(mem_a, "memory_id", ""))
-        id_b = str(getattr(mem_b, "memory_id", ""))
-        pair_key: frozenset[str] = frozenset({id_a, id_b})
-        if pair_key in seen_pairs:
-            continue
-        seen_pairs.add(pair_key)
-
-        conf_a = _confidence(mem_a)
-        conf_b = _confidence(mem_b)
-        score = _contradiction_score(conf_a, conf_b)
-
-        if score < CONTRADICTION_SCORE_GATE:
-            logger.debug(
-                "graph.contradiction | score below gate — skipping | "
-                "pair=(%s, %s) score=%.4f",
-                id_a, id_b, score,
-            )
-            continue
-
-        # memory_id_a = higher-confidence memory (the "winner" side).
-        if conf_a >= conf_b:
-            winner_id, loser_id = id_a, id_b
-            winner_obj, loser_obj = object_a, object_b
-        else:
-            winner_id, loser_id = id_b, id_a
-            winner_obj, loser_obj = object_b, object_a
-
-        results.append(
-            ContradictionResult(
-                memory_id_a=winner_id,
-                memory_id_b=loser_id,
-                entity=entity_a,
-                relation=relation_a,
-                object_a=winner_obj,
-                object_b=loser_obj,
-                score=score,
-            )
-        )
-
+        result = _conflict_between(mem_a, mem_b)
+        if result is not None:
+            seen.add(pair)
+            results.append(result)
     return results
 
 
+def find_conflicts_for(new_memory: Any, existing: Sequence[Any]) -> list[ContradictionResult]:
+    """Contradictions between one new fact and existing facts (not among the existing ones)."""
+    new_id = str(getattr(new_memory, "memory_id", ""))
+    out = []
+    for other in existing:
+        if str(getattr(other, "memory_id", "")) == new_id:
+            continue
+        result = _conflict_between(new_memory, other)
+        if result is not None:
+            out.append(result)
+    return out
+
+
 # ---------------------------------------------------------------------------
-# FalkorDB + DuckDB persistence helpers
+# persistence
 # ---------------------------------------------------------------------------
 
 
-async def _write_contradiction_event(
-    graph_store: FalkorDBStore,
-    event: ContradictionResult,
-) -> None:
-    """
-    Write a ContradictionEvent node to FalkorDB.
-
-    Uses MERGE on event_id so reflection cycles that re-run over the same
-    memory cluster don't create duplicate nodes.
-    """
+async def _write_contradiction_event(graph_store: "FalkorDBStore", event: ContradictionResult) -> None:
+    """Mirror a contradiction into the graph (best effort; DuckDB is the record)."""
     if not graph_store or not getattr(graph_store, "_initialised", False):
-        logger.warning(
-            "graph.contradiction | FalkorDB unavailable — "
-            "ContradictionEvent not persisted | event_id=%s",
-            event.event_id,
-        )
         return
-
     cypher = """
         MERGE (e:ContradictionEvent {event_id: $event_id})
         SET e.memory_id_a = $memory_id_a,
@@ -260,60 +273,44 @@ async def _write_contradiction_event(
                 "created_at": event.created_at,
             },
         )
-        logger.info(
-            "graph.contradiction | ContradictionEvent written | "
-            "event_id=%s memory_a=%s memory_b=%s score=%.4f",
-            event.event_id, event.memory_id_a, event.memory_id_b, event.score,
-        )
     except Exception as exc:
-        logger.warning(
-            "graph.contradiction | FalkorDB write failed | "
-            "event_id=%s | error=%s", event.event_id, exc,
-        )
+        logger.warning("contradiction | graph write failed | event_id=%s | %s", event.event_id, exc)
 
 
-async def _update_contradicted_by(
-    duckdb_store: "DuckDBStore",
-    loser_memory_id: str,
-    event_id: str,
-) -> None:
-    """
-    Append event_id to the contradicted_by list on the weaker SemanticMemory
-    row in DuckDB.
-
-    DuckDB does not have a native list-append; we read, modify, write back.
-    All failures are logged at WARNING — a DuckDB update failure is non-fatal
-    for the ContradictionEvent itself (already written to FalkorDB).
-    """
+async def _update_contradicted_by(duckdb_store: "DuckDBStore", memory_id: str, other_memory_id: str) -> None:
+    """Record on a fact which other fact contradicts it."""
     try:
-        existing = duckdb_store.get_memory(loser_memory_id)
-        if existing is None:
-            logger.warning(
-                "graph.contradiction | memory not found in DuckDB — "
-                "contradicted_by not updated | memory_id=%s",
-                loser_memory_id,
-            )
+        existing = duckdb_store.get_memory(memory_id)
+        current = [str(x) for x in (getattr(existing, "contradicted_by", None) or [])]
+        if other_memory_id in current:
             return
-
-        current: list[str] = list(getattr(existing, "contradicted_by", None) or [])
-        if event_id in current:
-            return  # Idempotent — already recorded.
-        current.append(event_id)
-        duckdb_store.update_field(
-            memory_id=loser_memory_id,
-            field_name="contradicted_by",
-            value=current,
-        )
+        current.append(other_memory_id)
+        duckdb_store.update_field(memory_id=memory_id, field_name="contradicted_by", value=current)
     except Exception as exc:
-        logger.warning(
-            "graph.contradiction | DuckDB contradicted_by update failed | "
-            "memory_id=%s event_id=%s | error=%s",
-            loser_memory_id, event_id, exc,
-        )
+        logger.warning("contradiction | contradicted_by update failed | memory_id=%s | %s", memory_id, exc)
+
+
+async def _persist(
+    events: list[ContradictionResult],
+    graph_store: "FalkorDBStore" | None,
+    duckdb_store: "DuckDBStore" | None,
+) -> list[ContradictionResult]:
+    persisted = []
+    for event in events:
+        if duckdb_store is not None:
+            if duckdb_store.contradiction_exists(event.memory_id_a, event.memory_id_b):
+                continue
+            duckdb_store.insert_contradiction({**event.to_dict(), "severity": event.score})
+            await _update_contradicted_by(duckdb_store, event.memory_id_a, event.memory_id_b)
+            await _update_contradicted_by(duckdb_store, event.memory_id_b, event.memory_id_a)
+        if graph_store is not None:
+            await _write_contradiction_event(graph_store, event)
+        persisted.append(event)
+    return persisted
 
 
 # ---------------------------------------------------------------------------
-# Public API
+# public API
 # ---------------------------------------------------------------------------
 
 
@@ -324,49 +321,16 @@ async def detect_and_flag(
     duckdb_store: "DuckDBStore" | None = None,
     **kwargs: Any,
 ) -> list[ContradictionResult]:
-    """
-    Check a newly ingested SemanticMemory against existing active memories
-    for the same (entity, relation) pair.
-
-    Call site: ingestion/relation_extractor.py after writing a RELATES edge.
-
-    Parameters
-    ----------
-    new_memory        : the freshly ingested SemanticMemory
-    existing_memories : active SemanticMemory objects for the same agent,
-                        pre-filtered by entity if possible for efficiency
-    graph_store       : open FalkorDBStore instance
-    duckdb_store      : open DuckDBStore instance
-
-    Returns
-    -------
-    List of ContradictionResult objects persisted during this call.
-    Empty list when no contradictions found.
-    """
-    target_graph = graph_store or kwargs.get("kuzu_store")
-    if duckdb_store is None:
-        duckdb_store = kwargs.get("duckdb")  # type: ignore
-
-    candidates = [m for m in existing_memories if _is_active(m)]
-    candidates_plus_new = [new_memory] + candidates
-
-    contradictions = _find_contradictions(candidates_plus_new)
-
-    for event in contradictions:
-        if target_graph is not None:
-            await _write_contradiction_event(target_graph, event)
-        if duckdb_store is not None:
-            await _update_contradicted_by(duckdb_store, event.memory_id_b, event.event_id)
-
-    if contradictions:
+    """Check a new fact against existing facts and record any contradictions."""
+    graph_store = graph_store or kwargs.get("kuzu_store")
+    duckdb_store = duckdb_store or kwargs.get("duckdb")
+    events = find_conflicts_for(new_memory, [m for m in existing_memories if _is_active(m)])
+    persisted = await _persist(events, graph_store, duckdb_store)
+    if persisted:
         logger.info(
-            "graph.contradiction | detect_and_flag | "
-            "memory_id=%s contradictions_found=%d",
-            str(getattr(new_memory, "memory_id", "?")),
-            len(contradictions),
+            "contradiction | memory_id=%s contradictions=%d", getattr(new_memory, "memory_id", "?"), len(persisted)
         )
-
-    return contradictions
+    return persisted
 
 
 async def detect_for_cluster(
@@ -375,60 +339,18 @@ async def detect_for_cluster(
     duckdb_store: "DuckDBStore" | None = None,
     **kwargs: Any,
 ) -> list[ContradictionResult]:
-    """
-    Run contradiction detection across all SemanticMemory objects in a
-    reflection cluster.
-
-    Call site: reflection/consolidator.py for each HDBSCAN cluster.
-
-    All pairwise combinations within the cluster are checked. Only ACTIVE
-    memories with non-empty entity and relation fields are considered.
-    ContradictionEvent nodes are written to FalkorDB and contradicted_by
-    lists updated in DuckDB.
-
-    Parameters
-    ----------
-    cluster_memories : all memories in the cluster (may include non-Semantic
-                       types — they are silently skipped via _spo() returning
-                       empty strings)
-    graph_store      : open FalkorDBStore instance
-    duckdb_store     : open DuckDBStore instance
-
-    Returns
-    -------
-    List of ContradictionResult objects persisted during this call.
-    """
-    target_graph = graph_store or kwargs.get("kuzu_store")
-    if duckdb_store is None:
-        duckdb_store = kwargs.get("duckdb")  # type: ignore
-
-    # Filter to SemanticMemory only — others have no SPO fields.
+    """Check every pair of facts in a group (e.g. an audit of all facts)."""
+    graph_store = graph_store or kwargs.get("kuzu_store")
+    duckdb_store = duckdb_store or kwargs.get("duckdb")
     semantic = [
-        m for m in cluster_memories
-        if getattr(m, "memory_type", "") in ("SEMANTIC", "semantic")
+        m
+        for m in cluster_memories
+        if str(getattr(getattr(m, "memory_type", ""), "value", getattr(m, "memory_type", ""))).upper() == "SEMANTIC"
         and _is_active(m)
     ]
-
     if len(semantic) < 2:
         return []
-
-    contradictions = _find_contradictions(semantic)
-
-    for event in contradictions:
-        if target_graph is not None:
-            await _write_contradiction_event(target_graph, event)
-        if duckdb_store is not None:
-            await _update_contradicted_by(duckdb_store, event.memory_id_b, event.event_id)
-
-    logger.info(
-        "graph.contradiction | detect_for_cluster | "
-        "cluster_size=%d semantic_count=%d contradictions_found=%d",
-        len(cluster_memories),
-        len(semantic),
-        len(contradictions),
-    )
-
-    return contradictions
+    return await _persist(_find_contradictions(semantic), graph_store, duckdb_store)
 
 
 async def flag_correction(
@@ -438,90 +360,38 @@ async def flag_correction(
     duckdb_store: "DuckDBStore" | None = None,
     **kwargs: Any,
 ) -> ContradictionResult | None:
-    """
-    Handle CORRECTION feedback signal.
-
-    Creates a ContradictionEvent between the superseded and corrected memory,
-    marks the superseded memory's contradicted_by field in DuckDB.
-    Archival of the superseded memory is the caller's responsibility
-    (autonomous/feedback_collector.py).
-
-    Parameters
-    ----------
-    superseded_memory : the original memory being corrected (will be archived
-                        by feedback_collector after this call)
-    corrected_memory  : the new memory ingested from the correction signal
-    graph_store       : open FalkorDBStore instance
-    duckdb_store      : open DuckDBStore instance
-
-    Returns
-    -------
-    ContradictionResult if an event was created, None otherwise.
-    """
-    target_graph = graph_store or kwargs.get("kuzu_store")
-    if duckdb_store is None:
-        duckdb_store = kwargs.get("duckdb")  # type: ignore
-
+    """Record that a human corrected a fact (always reported, regardless of severity)."""
+    graph_store = graph_store or kwargs.get("kuzu_store")
+    duckdb_store = duckdb_store or kwargs.get("duckdb")
     sup_id = str(getattr(superseded_memory, "memory_id", ""))
     cor_id = str(getattr(corrected_memory, "memory_id", ""))
-
     if not sup_id or not cor_id:
-        logger.warning(
-            "graph.contradiction | flag_correction called with missing "
-            "memory_id | superseded=%s corrected=%s", sup_id, cor_id,
-        )
+        logger.warning("contradiction | flag_correction called with a missing memory_id")
         return None
-
-    sup_entity, sup_relation, sup_object = _spo(superseded_memory)
+    entity, relation, sup_object = _spo(superseded_memory)
     _, _, cor_object = _spo(corrected_memory)
-
-    # Correction always generates a ContradictionEvent regardless of
-    # CONTRADICTION_SCORE_GATE — the agent explicitly flagged this as wrong.
-    conf_sup = _confidence(superseded_memory)
-    conf_cor = _confidence(corrected_memory)
-    score = _contradiction_score(conf_sup, conf_cor)
-
     event = ContradictionResult(
-        memory_id_a=cor_id,      # corrected = winner side
-        memory_id_b=sup_id,      # superseded = loser side
-        entity=sup_entity,
-        relation=sup_relation,
+        memory_id_a=cor_id,
+        memory_id_b=sup_id,
+        entity=entity,
+        relation=relation,
         object_a=cor_object,
         object_b=sup_object,
-        score=max(score, CONTRADICTION_SCORE_GATE),  # floor at gate for corrections
+        score=max(_contradiction_score(_confidence(superseded_memory), _confidence(corrected_memory)), CONTRADICTION_SCORE_GATE),
+        reason="Corrected by a human",
     )
-
-    if target_graph is not None:
-        await _write_contradiction_event(target_graph, event)
-    if duckdb_store is not None:
-        await _update_contradicted_by(duckdb_store, sup_id, event.event_id)
-
-    logger.info(
-        "graph.contradiction | flag_correction | "
-        "superseded=%s corrected=%s event_id=%s",
-        sup_id, cor_id, event.event_id,
-    )
+    await _persist([event], graph_store, duckdb_store)
     return event
 
-async def mark_resolved(
-    event_id: str,
-    graph_store: FalkorDBStore,
-) -> None:
-    """Set resolved=True on a ContradictionEvent node in FalkorDB."""
-    if not graph_store or not getattr(graph_store, "_initialised", False):
-        logger.warning(
-            "graph.contradiction | FalkorDB unavailable — mark_resolved skipped | event_id=%s",
-            event_id,
-        )
+
+async def mark_resolved(event_id: str, graph_store: "FalkorDBStore" | None = None, duckdb_store: "DuckDBStore" | None = None, resolution: str = "resolved") -> None:
+    if duckdb_store is not None:
+        duckdb_store.resolve_contradiction(event_id, resolution)
+    if graph_store is None or not getattr(graph_store, "_initialised", False):
         return
-
-    cypher = """
-        MATCH (e:ContradictionEvent {event_id: $event_id})
-        SET e.resolved = true
-    """
     try:
-        await graph_store.graph.query(cypher, {"event_id": event_id})
-        logger.info("graph.contradiction | ContradictionEvent resolved | event_id=%s", event_id)
+        await graph_store.graph.query(
+            "MATCH (e:ContradictionEvent {event_id: $event_id}) SET e.resolved = true", {"event_id": event_id}
+        )
     except Exception as exc:
-        logger.warning("graph.contradiction | mark_resolved failed | event_id=%s | error=%s", event_id, exc)
-
+        logger.warning("contradiction | mark_resolved failed | event_id=%s | %s", event_id, exc)

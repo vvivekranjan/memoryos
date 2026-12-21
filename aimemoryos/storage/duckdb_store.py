@@ -1,258 +1,167 @@
 from __future__ import annotations
 
-import duckdb
-import orjson
-import sys
 import asyncio
-import numpy as np
-import json
-
-from typing import Any
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Iterator
 from uuid import UUID
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from aimemoryos.core.exceptions import DuplicateMemoryError, InvalidLifecycleTransitionError, MemoryNotFoundError
-from aimemoryos.memory.models import (
-    BaseMemory,
-    LifecycleStateEnum,
-    ModalityEnum,
-    ProvenanceEnum,
-    MemoryTypeEnum,
-    SpeakerRoleEnum,
-)
-
-from aimemoryos.memory.episodic import EpisodicMemory
-from aimemoryos.memory.working import WorkingMemory
-from aimemoryos.memory.semantic import SemanticMemory
-from aimemoryos.memory.procedural import ProceduralMemory
-
-# ============================================================
-# CONSTANTS
-# ============================================================
+import duckdb
+import orjson
 
 from aimemoryos.core.config import config
+from aimemoryos.core.exceptions import (
+    DuplicateMemoryError,
+    InvalidLifecycleTransitionError,
+    MemoryNotFoundError,
+)
+from aimemoryos.memory.episodic import EpisodicMemory
+from aimemoryos.memory.models import BaseMemory, LifecycleStateEnum, MemoryTypeEnum
+from aimemoryos.memory.procedural import ProceduralMemory
+from aimemoryos.memory.semantic import SemanticMemory
+from aimemoryos.memory.working import WorkingMemory
+
 DB_PATH = Path(config.data_dir) / "memory.duckdb"
+SCHEMA_VERSION = 2
+
+MEMORY_CLASSES: dict[str, type[BaseMemory]] = {
+    MemoryTypeEnum.EPISODIC.value: EpisodicMemory,
+    MemoryTypeEnum.WORKING.value: WorkingMemory,
+    MemoryTypeEnum.SEMANTIC.value: SemanticMemory,
+    MemoryTypeEnum.PROCEDURAL.value: ProceduralMemory,
+}
+
+# Allowed lifecycle moves. STALE -> ACTIVE lets a human reinstate a fact that
+# was superseded by mistake when resolving a contradiction.
+LEGAL_TRANSITIONS: dict[str, set[str]] = {
+    "ACTIVE": {"STALE"},
+    "STALE": {"ARCHIVED", "ACTIVE"},
+    "ARCHIVED": {"PRUNED"},
+    "PRUNED": set(),
+}
 
 # ============================================================
-# SQL
+# SCHEMA
+# One DuckDB file per tenant, so no tenant column is needed:
+# isolation is physical, not a WHERE clause.
 # ============================================================
 
-CREATE_MEMORIES_TABLE = """
-CREATE TABLE IF NOT EXISTS memories (
-    memory_id UUID PRIMARY KEY,
+SCHEMA = [
+    """
+    CREATE TABLE IF NOT EXISTS schema_info (
+        key VARCHAR PRIMARY KEY,
+        value VARCHAR NOT NULL
+    )
+    """,
+    # Every memory, whole, as validated JSON (payload) plus the columns
+    # that queries filter or sort on.
+    """
+    CREATE TABLE IF NOT EXISTS memories (
+        memory_id        VARCHAR PRIMARY KEY,
+        memory_type      VARCHAR NOT NULL,
+        agent_id         VARCHAR NOT NULL,
+        content          TEXT NOT NULL,
+        sha256           VARCHAR NOT NULL,
+        document_id      VARCHAR,
+        lifecycle_state  VARCHAR NOT NULL,
+        provenance       VARCHAR NOT NULL,
+        importance_score DOUBLE NOT NULL,
+        access_count     INTEGER NOT NULL,
+        created_at       TIMESTAMP NOT NULL,
+        last_accessed_at TIMESTAMP NOT NULL,
+        decay_anchor     TIMESTAMP NOT NULL,
+        payload          JSON NOT NULL
+    )
+    """,
+    # Structured facts (subject, relation, object) for SemanticMemory.
+    """
+    CREATE TABLE IF NOT EXISTS facts (
+        memory_id      VARCHAR PRIMARY KEY,
+        entity         VARCHAR NOT NULL,
+        entity_key     VARCHAR NOT NULL,
+        relation       VARCHAR NOT NULL,
+        object_value   VARCHAR NOT NULL,
+        value_type     VARCHAR NOT NULL,
+        numeric_value  DOUBLE,
+        unit           VARCHAR,
+        cardinality    VARCHAR NOT NULL,
+        confidence     DOUBLE NOT NULL,
+        valid_from     VARCHAR,
+        valid_to       VARCHAR,
+        superseded_by  VARCHAR,
+        contradicted_by JSON NOT NULL
+    )
+    """,
+    # Hallucination firewall: hypotheses and imagined content, kept apart
+    # from facts until a human approves or rejects them.
+    """
+    CREATE TABLE IF NOT EXISTS isolated_memories (
+        memory_id   VARCHAR PRIMARY KEY,
+        memory_type VARCHAR NOT NULL,
+        agent_id    VARCHAR NOT NULL,
+        content     TEXT NOT NULL,
+        provenance  VARCHAR NOT NULL,
+        created_at  TIMESTAMP NOT NULL,
+        payload     JSON NOT NULL
+    )
+    """,
+    # Every embedding is kept so the vector index can be rebuilt exactly.
+    """
+    CREATE TABLE IF NOT EXISTS embeddings (
+        memory_id VARCHAR PRIMARY KEY,
+        model     VARCHAR NOT NULL,
+        vector    FLOAT[] NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS documents (
+        document_id VARCHAR PRIMARY KEY,
+        agent_id    VARCHAR NOT NULL,
+        sha256      VARCHAR NOT NULL,
+        title       VARCHAR,
+        source      VARCHAR,
+        chunk_count INTEGER NOT NULL,
+        created_at  TIMESTAMP NOT NULL,
+        metadata    JSON NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS contradictions (
+        event_id    VARCHAR PRIMARY KEY,
+        memory_id_a VARCHAR NOT NULL,
+        memory_id_b VARCHAR NOT NULL,
+        entity      VARCHAR NOT NULL,
+        relation    VARCHAR NOT NULL,
+        object_a    VARCHAR NOT NULL,
+        object_b    VARCHAR NOT NULL,
+        severity    DOUBLE NOT NULL,
+        reason      VARCHAR NOT NULL,
+        resolved    BOOLEAN NOT NULL,
+        resolution  VARCHAR,
+        created_at  TIMESTAMP NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_memories_agent ON memories(agent_id)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_type ON memories(memory_type)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_state ON memories(lifecycle_state)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_sha ON memories(sha256)",
+    "CREATE INDEX IF NOT EXISTS idx_memories_doc ON memories(document_id)",
+    "CREATE INDEX IF NOT EXISTS idx_facts_key ON facts(entity_key, relation)",
+    "CREATE INDEX IF NOT EXISTS idx_documents_sha ON documents(sha256)",
+]
 
-    schema_version VARCHAR NOT NULL,
-    memory_type VARCHAR NOT NULL,
-
-    agent_id VARCHAR NOT NULL,
-
-    content TEXT NOT NULL,
-    sha256 VARCHAR NOT NULL,
-    modality VARCHAR NOT NULL,
-
-    lifecycle_state VARCHAR NOT NULL,
-
-    created_at TIMESTAMP NOT NULL,
-    last_accessed_at TIMESTAMP NOT NULL,
-
-    access_count INTEGER NOT NULL,
-
-    decay_anchor TIMESTAMP NOT NULL,
-    decay_multiplier DOUBLE NOT NULL,
-
-    importance_score DOUBLE NOT NULL,
-    salience_score DOUBLE NOT NULL,
-
-    vad_v DOUBLE,
-    vad_a DOUBLE,
-    vad_d DOUBLE,
-
-    emotional_class VARCHAR,
-
-    provenance VARCHAR NOT NULL,
-    provenance_confidence DOUBLE NOT NULL,
-
-    graph_node_id VARCHAR,
-
-    forward_ref UUID,
-
-    tags JSON,
-    metadata JSON
-);
-"""
-
-CREATE_EPISODIC_TABLE = """
-CREATE TABLE IF NOT EXISTS episodic_memories (
-    memory_id UUID PRIMARY KEY,
-
-    session_id UUID NOT NULL,
-
-    turn_index INTEGER NOT NULL,
-
-    speaker_role VARCHAR NOT NULL,
-
-    referenced_memory_ids JSON,
-
-    emotional_snapshot JSON,
-
-    is_system_message BOOLEAN NOT NULL,
-
-    tool_call_id VARCHAR
-);
-"""
-
-CREATE_WORKING_TABLE = """
-CREATE TABLE IF NOT EXISTS working_memories (
-    memory_id UUID PRIMARY KEY,
-
-    session_id UUID NOT NULL,
-
-    ttl_seconds INTEGER NOT NULL,
-
-    promoted_to UUID,
-
-    scratch_data JSON,
-
-    expires_at TIMESTAMP
-);
-"""
-
-CREATE_SEMANTIC_TABLE = """
-CREATE TABLE IF NOT EXISTS semantic_memories (
-    memory_id UUID PRIMARY KEY,
-
-    entity VARCHAR NOT NULL,
-
-    relation VARCHAR NOT NULL,
-
-    object_value VARCHAR NOT NULL,
-
-    confidence DOUBLE NOT NULL,
-
-    entity_type VARCHAR,
-
-    object_type VARCHAR,
-
-    source_url VARCHAR,
-
-    contradicted_by UUID[],
-
-    promoted_from UUID
-);
-"""
-
-CREATE_PROCEDURAL_TABLE = """
-CREATE TABLE IF NOT EXISTS procedural_memories (
-    memory_id UUID PRIMARY KEY,
-
-    trigger_condition TEXT NOT NULL,
-
-    steps VARCHAR[] NOT NULL,
-
-    success_count INTEGER DEFAULT 0,
-
-    failure_count INTEGER DEFAULT 0,
-
-    avg_exec_time_ms DOUBLE,
-
-    abstracted_from UUID[],
-
-    domain VARCHAR
-);
-"""
-
-CREATE_ISOLATED_TABLE = """
-CREATE TABLE IF NOT EXISTS isolated_memories (
-    memory_id UUID PRIMARY KEY,
-
-    schema_version VARCHAR NOT NULL,
-    memory_type VARCHAR NOT NULL,
-
-    agent_id VARCHAR NOT NULL,
-
-    content TEXT NOT NULL,
-    sha256 VARCHAR NOT NULL,
-    modality VARCHAR NOT NULL,
-
-    lifecycle_state VARCHAR NOT NULL,
-
-    created_at TIMESTAMP NOT NULL,
-    last_accessed_at TIMESTAMP NOT NULL,
-
-    access_count INTEGER NOT NULL,
-
-    decay_anchor TIMESTAMP NOT NULL,
-    decay_multiplier DOUBLE NOT NULL,
-
-    importance_score DOUBLE NOT NULL,
-    salience_score DOUBLE NOT NULL,
-
-    vad_v DOUBLE,
-    vad_a DOUBLE,
-    vad_d DOUBLE,
-
-    emotional_class VARCHAR,
-
-    provenance VARCHAR NOT NULL,
-    provenance_confidence DOUBLE NOT NULL,
-
-    graph_node_id VARCHAR,
-
-    forward_ref UUID,
-
-    tags JSON,
-    metadata JSON
-);
-"""
-
-CREATE_AGENT_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_memories_agent
-ON memories(agent_id);
-"""
-
-CREATE_TYPE_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_memories_type
-ON memories(memory_type, agent_id);
-"""
-
-CREATE_LIFECYCLE_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_mem_lifecycle
-ON memories(lifecycle_state, agent_id);
-"""
-
-CREATE_CREATED_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_memories_created
-ON memories(created_at);
-"""
-
-CREATE_IMPORTANCE_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_memories_importance
-ON memories(importance_score DESC);
-"""
-
-CREATE_SHA256_INDEX = """
-CREATE INDEX IF NOT EXISTS idx_memories_sha256
-ON memories(sha256);
-"""
 
 # ============================================================
 # HELPERS
 # ============================================================
 
 
-def json_dumps(value) -> str:
-    return orjson.dumps(
-        value,
-        option=orjson.OPT_SORT_KEYS,
-    ).decode()
+def json_dumps(value: Any) -> str:
+    return orjson.dumps(value, option=orjson.OPT_SORT_KEYS, default=str).decode()
 
 
-def json_loads(value: str | dict | list | None):
+def json_loads(value: Any) -> Any:
     if value is None:
         return None
     if isinstance(value, (dict, list)):
@@ -261,908 +170,563 @@ def json_loads(value: str | dict | list | None):
 
 
 def coerce_uuid(value: UUID | str) -> UUID:
-    return value if isinstance(value, UUID) else UUID(value)
+    return value if isinstance(value, UUID) else UUID(str(value))
 
 
-def enum_value(value):
+def enum_value(value: Any) -> Any:
     return value.value if hasattr(value, "value") else value
+
+
+def _utc_naive(value: datetime) -> datetime:
+    """DuckDB TIMESTAMP is naive; store everything as UTC."""
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def _utc_aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
 
 class DuckDBStore:
     """
-    Materialized memory state store.
+    Materialised memory state for ONE tenant.
 
-    IMPORTANT:
-    DuckDB is reconstructable from SQLite replay.
-
-    DuckDB is derived state.
+    Thread-safe: a single connection guarded by a lock. DuckDB allows one
+    writer process per file, so run one memory-service process per tenant
+    folder (or move to Postgres, planned behind this interface).
     """
 
-    def __init__(
-        self,
-        db_path: Path = DB_PATH
-    ):
-        self.db_path = db_path
-        self.db_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
+    def __init__(self, db_path: Path = DB_PATH):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = duckdb.connect(str(self.db_path))
+        self._lock = threading.RLock()
+
+    # ---------------------------------------------------------
+    # connection helpers
+    # ---------------------------------------------------------
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
+        # Kept for backwards compatibility with callers that use cursors.
         return self._conn.cursor()
 
-    async def content_hash_exists(
-        self,
-        *,
-        agent_id: str,
-        content_hash: str,
-    ) -> bool:
-        """
-        Implements DedupStore.content_hash_exists.
-        """
-        def _check():
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT 1 FROM memories WHERE agent_id = ? AND sha256 = ?",
-                    [agent_id, content_hash],
-                ).fetchone()
-                return row is not None
-        
-        return await asyncio.to_thread(_check)
+    def _exec(self, sql: str, params: list[Any] | None = None) -> duckdb.DuckDBPyConnection:
+        with self._lock:
+            return self._conn.execute(sql, params or [])
+
+    def _fetchall(self, sql: str, params: list[Any] | None = None) -> list[tuple]:
+        with self._lock:
+            return self._conn.execute(sql, params or []).fetchall()
+
+    def _fetchone(self, sql: str, params: list[Any] | None = None) -> tuple | None:
+        with self._lock:
+            return self._conn.execute(sql, params or []).fetchone()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def ping(self) -> bool:
+        return self._fetchone("SELECT 1") == (1,)
+
+    # ---------------------------------------------------------
+    # schema
+    # ---------------------------------------------------------
 
     def initialise(self) -> None:
-        with self._connect() as conn:
-            conn.execute(CREATE_MEMORIES_TABLE)
-            conn.execute(CREATE_ISOLATED_TABLE)
-            conn.execute(CREATE_EPISODIC_TABLE)
-            conn.execute(CREATE_WORKING_TABLE)
-            conn.execute(CREATE_SEMANTIC_TABLE)
-            conn.execute(CREATE_PROCEDURAL_TABLE)
+        with self._lock:
+            legacy = self._conn.execute(
+                "SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_name = 'memories' AND column_name = 'schema_version'"
+            ).fetchone()[0]
+            if legacy:
+                raise RuntimeError(
+                    f"{self.db_path} was created by aimemoryos 0.2 and uses the old schema. "
+                    "Point AIMEMORYOS_DATA_DIR at a new folder and re-ingest your documents."
+                )
+            for statement in SCHEMA:
+                self._conn.execute(statement)
+            self._conn.execute(
+                "INSERT OR REPLACE INTO schema_info VALUES ('schema_version', ?)",
+                [str(SCHEMA_VERSION)],
+            )
 
-            conn.execute(CREATE_AGENT_INDEX)
-            conn.execute(CREATE_TYPE_INDEX)
-            conn.execute(CREATE_CREATED_INDEX)
-            conn.execute(CREATE_IMPORTANCE_INDEX)
-            conn.execute(CREATE_SHA256_INDEX)
+    # ---------------------------------------------------------
+    # dedup + documents
+    # ---------------------------------------------------------
+
+    async def content_hash_exists(self, *, agent_id: str | None = None, content_hash: str) -> bool:
+        """True if this tenant already holds a document or chunk with this hash.
+
+        Dedup is tenant-wide on purpose: if the AI CEO and customer care both
+        upload the same price list, it is stored once.
+        """
+
+        def _check() -> bool:
+            doc = self._fetchone("SELECT 1 FROM documents WHERE sha256 = ? LIMIT 1", [content_hash])
+            if doc:
+                return True
+            row = self._fetchone(
+                "SELECT 1 FROM memories WHERE sha256 = ? AND lifecycle_state <> 'PRUNED' LIMIT 1",
+                [content_hash],
+            )
+            return row is not None
+
+        return await asyncio.to_thread(_check)
+
+    def insert_document(
+        self,
+        *,
+        document_id: str,
+        agent_id: str,
+        sha256: str,
+        chunk_count: int,
+        title: str | None = None,
+        source: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        self._exec(
+            "INSERT OR REPLACE INTO documents VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                document_id,
+                agent_id,
+                sha256,
+                title,
+                source,
+                chunk_count,
+                _utc_naive(datetime.now(timezone.utc)),
+                json_dumps(metadata or {}),
+            ],
+        )
+
+    def get_document(self, document_id: str) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT document_id, agent_id, sha256, title, source, chunk_count, created_at, metadata "
+            "FROM documents WHERE document_id = ?",
+            [document_id],
+        )
+        if row is None:
+            return None
+        return {
+            "document_id": row[0],
+            "agent_id": row[1],
+            "sha256": row[2],
+            "title": row[3],
+            "source": row[4],
+            "chunk_count": row[5],
+            "created_at": _utc_aware(row[6]),
+            "metadata": json_loads(row[7]),
+        }
+
+    def document_by_sha(self, sha256: str) -> dict[str, Any] | None:
+        row = self._fetchone("SELECT document_id FROM documents WHERE sha256 = ? LIMIT 1", [sha256])
+        return self.get_document(row[0]) if row else None
+
+    def memory_ids_for_document(self, document_id: str) -> list[UUID]:
+        rows = self._fetchall("SELECT memory_id FROM memories WHERE document_id = ?", [document_id])
+        return [coerce_uuid(r[0]) for r in rows]
+
+    def delete_document_record(self, document_id: str) -> None:
+        self._exec("DELETE FROM documents WHERE document_id = ?", [document_id])
+
+    # ---------------------------------------------------------
+    # writes
+    # ---------------------------------------------------------
 
     def insert_memory(
         self,
         memory: BaseMemory,
+        *,
+        embedding: list[float] | None = None,
+        embedding_model: str | None = None,
     ) -> None:
-        """
-        Inserts memory into materialized state store.
+        """Inserts a memory (and its embedding / fact row) in one transaction."""
+        memory_id = str(memory.memory_id)
+        payload = memory.model_dump(mode="json")
+        document_id = (memory.metadata or {}).get("document_id")
 
-        IMPORTANT:
-        No orchestration logic here.
-        No event logging here.
-        """
-
-        self._insert_into_table("memories", memory)
-
-    def insert_isolated_memory(
-        self,
-        memory: BaseMemory,
-    ) -> None:
-        """
-        Inserts memory into isolated store for hallucination firewall.
-        """
-
-        self._insert_into_table("isolated_memories", memory)
-
-    def _insert_into_table(
-        self,
-        table_name: str,
-        memory: BaseMemory,
-    ) -> None:
-
-        if table_name not in {"memories", "isolated_memories"}:
-            raise ValueError(f"Invalid table_name: {table_name}")
-
-        with self._connect() as conn:
-
-            conn.begin()
-
+        with self._lock:
+            conn = self._conn
+            conn.execute("BEGIN TRANSACTION")
             try:
+                if conn.execute("SELECT 1 FROM memories WHERE memory_id = ?", [memory_id]).fetchone():
+                    raise DuplicateMemoryError(f"Memory already exists: {memory_id}")
 
-                existing = conn.execute(
-                    f"""
-                    SELECT memory_id
-                    FROM {table_name}
-                    WHERE memory_id = ?
-                    """,
-                    [str(memory.memory_id)],
-                ).fetchone()
-
-                if existing:
-                    raise DuplicateMemoryError(
-                        f"Memory already exists: {memory.memory_id}"
-                    )
-                
                 conn.execute(
-                    f"""
-                    INSERT INTO {table_name} (
-                        memory_id,
-                        schema_version,
-                        memory_type,
-                        agent_id,
-
-                        content,
-                        sha256,
-                        modality,
-
-                        lifecycle_state,
-
-                        created_at,
-                        last_accessed_at,
-
-                        access_count,
-
-                        decay_anchor,
-                        decay_multiplier,
-
-                        importance_score,
-                        salience_score,
-
-                        vad_v,
-                        vad_a,
-                        vad_d,
-
-                        emotional_class,
-
-                        provenance,
-                        provenance_confidence,
-
-                        graph_node_id,
-
-                        forward_ref,
-
-                        tags,
-                        metadata
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                    "INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     [
-                        str(memory.memory_id),
-                        memory.schema_version,
+                        memory_id,
                         enum_value(memory.memory_type),
-
                         memory.agent_id,
-
                         memory.content,
                         memory.sha256,
-                        enum_value(memory.modality),
-
+                        str(document_id) if document_id else None,
                         enum_value(memory.lifecycle_state),
-
-                        memory.created_at,
-                        memory.last_accessed_at,
-
-                        memory.access_count,
-
-                        memory.decay_anchor,
-                        memory.decay_multiplier,
-
-                        memory.importance_score,
-                        memory.salience_score,
-
-                        memory.vad_v,
-                        memory.vad_a,
-                        memory.vad_d,
-
-                        memory.emotional_class,
-
                         enum_value(memory.provenance),
-                        memory.provenance_confidence,
-
-                        memory.graph_node_id,
-
-                        (
-                            str(memory.forward_ref)
-                            if memory.forward_ref
-                            else None
-                        ),
-
-                        json_dumps(memory.tags),
-                        json_dumps(memory.metadata),
+                        memory.importance_score,
+                        memory.access_count,
+                        _utc_naive(memory.created_at),
+                        _utc_naive(memory.last_accessed_at),
+                        _utc_naive(memory.decay_anchor),
+                        json_dumps(payload),
                     ],
                 )
 
-                # =================================================
-                # Episodic
-                # =================================================
-
-                if isinstance(memory, EpisodicMemory):
-
+                if isinstance(memory, SemanticMemory):
+                    meta = memory.metadata or {}
                     conn.execute(
-                        """
-                        INSERT INTO episodic_memories (
-                            memory_id,
-                            session_id,
-                            turn_index,
-                            speaker_role,
-                            referenced_memory_ids,
-                            emotional_snapshot,
-                            is_system_message,
-                            tool_call_id
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
+                        "INSERT INTO facts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         [
-                            str(memory.memory_id),
-                            str(memory.session_id),
-                            memory.turn_index,
-                            enum_value(memory.speaker_role),
-
-                            json_dumps(
-                                [
-                                    str(x)
-                                    for x in memory.referenced_memory_ids
-                                ]
-                            ),
-
-                            (
-                                json_dumps(memory.emotional_snapshot)
-                                if memory.emotional_snapshot
-                                else None
-                            ),
-
-                            memory.is_system_message,
-
-                            memory.tool_call_id,
-                        ],
-                    )
-
-                # =================================================
-                # Working
-                # =================================================
-
-                elif isinstance(memory, WorkingMemory):
-
-                    conn.execute(
-                        """
-                        INSERT INTO working_memories (
                             memory_id,
-                            session_id,
-                            ttl_seconds,
-                            promoted_to,
-                            scratch_data,
-                            expires_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        [
-                            str(memory.memory_id),
-                            str(memory.session_id),
-
-                            memory.ttl_seconds,
-
-                            (
-                                str(memory.promoted_to)
-                                if memory.promoted_to
-                                else None
-                            ),
-
-                            json_dumps(memory.scratch_data),
-
-                            memory.expires_at,
-                        ],
-                    )
-                
-                # =================================================
-                # Semantic
-                # =================================================
-
-                elif isinstance(memory, SemanticMemory):
-
-                    conn.execute(
-                        """
-                        INSERT INTO semantic_memories (
-                            memory_id,
-                            entity,
-                            relation,
-                            object_value,
-                            confidence,
-                            entity_type,
-                            object_type,
-                            source_url,
-                            contradicted_by,
-                            promoted_from
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [
-                            str(memory.memory_id),
-                            str(memory.entity),
-                            str(memory.relation),
-                            str(memory.object_value),
+                            memory.entity,
+                            meta.get("entity_key") or memory.entity.strip().lower(),
+                            memory.relation,
+                            memory.object_value,
+                            meta.get("value_type") or "text",
+                            meta.get("numeric_value"),
+                            meta.get("unit"),
+                            meta.get("cardinality") or "single",
                             memory.confidence,
-                            memory.entity_type,
-                            memory.object_type,
-                            memory.source_url,
-
-                            json_dumps(
-                                [
-                                    str(x)
-                                    for x in memory.contradicted_by
-                                ]
-                            ),
-
-                            (
-                                str(memory.promoted_from)
-                                if memory.promoted_from
-                                else None
-                            ),
+                            meta.get("valid_from"),
+                            meta.get("valid_to"),
+                            None,
+                            json_dumps([str(x) for x in memory.contradicted_by]),
                         ],
                     )
 
-                # =================================================
-                # Procedural
-                # =================================================
-
-                elif isinstance(memory, ProceduralMemory):
-
+                if embedding is not None:
                     conn.execute(
-                        """
-                        INSERT INTO procedural_memories (
-                            memory_id,
-                            trigger_condition,
-                            steps,
-                            success_count,
-                            failure_count,
-                            avg_exec_time_ms,
-                            abstracted_from,
-                            domain
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [
-                            str(memory.memory_id),
-                            str(memory.trigger_condition),
-
-                            json_dumps(memory.steps),
-
-                            memory.success_count,
-                            memory.failure_count,
-                            memory.avg_execution_time_ms,
-
-                            json_dumps(
-                                [
-                                    str(x)
-                                    for x in memory.abstracted_from
-                                ]
-                            ),
-
-                            memory.domain,
-                        ],
+                        "INSERT OR REPLACE INTO embeddings VALUES (?, ?, ?)",
+                        [memory_id, embedding_model or "unknown", [float(x) for x in embedding]],
                     )
-            
-                conn.commit()
-            
+
+                conn.execute("COMMIT")
             except Exception:
-                conn.rollback()
+                conn.execute("ROLLBACK")
                 raise
-    
-    def delete_memory(
-        self,
-        memory_id: UUID,
-    ) -> None:
-        """
-        Deletes a memory across all type tables and the base memories table.
-        """
-        mid_str = str(memory_id)
-        
-        with self._connect() as conn:
+
+    def insert_isolated_memory(self, memory: BaseMemory) -> None:
+        self._exec(
+            "INSERT INTO isolated_memories VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                str(memory.memory_id),
+                enum_value(memory.memory_type),
+                memory.agent_id,
+                memory.content,
+                enum_value(memory.provenance),
+                _utc_naive(memory.created_at),
+                json_dumps(memory.model_dump(mode="json")),
+            ],
+        )
+
+    def delete_memory(self, memory_id: UUID | str) -> bool:
+        """Deletes a memory from every table. Returns True if anything was deleted."""
+        mid = str(memory_id)
+        with self._lock:
+            conn = self._conn
+            conn.execute("BEGIN TRANSACTION")
             try:
-                conn.execute("BEGIN TRANSACTION")
-                conn.execute("DELETE FROM episodic_memories WHERE memory_id = ?", [mid_str])
-                conn.execute("DELETE FROM working_memories WHERE memory_id = ?", [mid_str])
-                conn.execute("DELETE FROM semantic_memories WHERE memory_id = ?", [mid_str])
-                conn.execute("DELETE FROM procedural_memories WHERE memory_id = ?", [mid_str])
-                conn.execute("DELETE FROM memories WHERE memory_id = ?", [mid_str])
-                conn.commit()
+                existed = bool(
+                    conn.execute("SELECT 1 FROM memories WHERE memory_id = ?", [mid]).fetchone()
+                    or conn.execute("SELECT 1 FROM isolated_memories WHERE memory_id = ?", [mid]).fetchone()
+                )
+                for table in ("facts", "embeddings", "memories", "isolated_memories"):
+                    conn.execute(f"DELETE FROM {table} WHERE memory_id = ?", [mid])
+                conn.execute("COMMIT")
+                return existed
             except Exception as exc:
-                conn.rollback()
-                raise RuntimeError(f"Failed to delete memory: {exc}") from exc
+                conn.execute("ROLLBACK")
+                raise RuntimeError(f"Failed to delete memory {mid}: {exc}") from exc
 
+    # ---------------------------------------------------------
+    # reads
+    # ---------------------------------------------------------
 
+    _SELECT = (
+        "SELECT m.memory_id, m.memory_type, m.lifecycle_state, m.importance_score, m.access_count, "
+        "m.last_accessed_at, m.decay_anchor, m.payload, f.contradicted_by "
+        "FROM memories m LEFT JOIN facts f ON f.memory_id = m.memory_id"
+    )
 
-    def _get_memory_with_conn(
-        self,
-        conn,
-        memory_id: UUID,
-    ) -> BaseMemory:
-        row = conn.execute(
-            """
-            SELECT
-                memory_id,
-                schema_version,
-                memory_type,
-                agent_id,
-                content,
-                sha256,
-                modality,
-                lifecycle_state,
-                created_at,
-                last_accessed_at,
-                access_count,
-                decay_anchor,
-                decay_multiplier,
-                importance_score,
-                salience_score,
-                vad_v,
-                vad_a,
-                vad_d,
-                emotional_class,
-                provenance,
-                provenance_confidence,
-                graph_node_id,
-                forward_ref,
-                tags,
-                metadata
-            FROM memories
-            WHERE memory_id = ?
-            """,
-            [str(memory_id)],
-        ).fetchone()
+    @staticmethod
+    def _row_to_memory(row: tuple) -> BaseMemory:
+        payload = json_loads(row[7])
+        payload.update(
+            {
+                "lifecycle_state": row[2],
+                "importance_score": row[3],
+                "access_count": row[4],
+                "last_accessed_at": _utc_aware(row[5]),
+                "decay_anchor": _utc_aware(row[6]),
+            }
+        )
+        if row[8] is not None:
+            payload["contradicted_by"] = json_loads(row[8])
+        cls = MEMORY_CLASSES.get(row[1], BaseMemory)
+        return cls.model_validate(payload)
 
+    def get_memory(self, memory_id: UUID | str) -> BaseMemory:
+        row = self._fetchone(f"{self._SELECT} WHERE m.memory_id = ?", [str(memory_id)])
         if row is None:
-            raise MemoryNotFoundError(
-                f"Memory not found: {memory_id}"
-            )
+            raise MemoryNotFoundError(f"Memory not found: {memory_id}")
+        return self._row_to_memory(row)
 
-        base_data = {
-            "memory_id": coerce_uuid(row[0]),
-            "schema_version": row[1],
-            "memory_type": MemoryTypeEnum(row[2]),
-            "agent_id": row[3],
-
-            "content": row[4],
-            "sha256": row[5],
-            "modality": ModalityEnum(row[6]),
-
-            "lifecycle_state": LifecycleStateEnum(row[7]),
-
-            "created_at": row[8],
-            "last_accessed_at": row[9],
-
-            "access_count": row[10],
-
-            "decay_anchor": row[11],
-            "decay_multiplier": row[12],
-
-            "importance_score": row[13],
-            "salience_score": row[14],
-
-            "vad_v": row[15],
-            "vad_a": row[16],
-            "vad_d": row[17],
-
-            "emotional_class": row[18],
-
-            "provenance": ProvenanceEnum(row[19]),
-            "provenance_confidence": row[20],
-
-            "graph_node_id": row[21],
-
-            "forward_ref": (
-                coerce_uuid(row[22])
-                if row[22]
-                else None
-            ),
-
-            "tags": json_loads(row[23]),
-
-            "metadata": json_loads(row[24]),
-        }
-
-        # =================================================
-        # Episodic
-        # =================================================
-
-        if row[2] == MemoryTypeEnum.EPISODIC.value:
-
-            ext = conn.execute(
-                """
-                SELECT *
-                FROM episodic_memories
-                WHERE memory_id = ?
-                """,
-                [str(memory_id)],
-            ).fetchone()
-
-            if ext is None:
-                raise MemoryNotFoundError(
-                    f"Episodic extension missing for: {memory_id}"
-                )
-
-            base_data.update(
-                {
-                    "session_id": coerce_uuid(ext[1]),
-                    "turn_index": ext[2],
-                    "speaker_role": SpeakerRoleEnum(ext[3]),
-
-                    "referenced_memory_ids": [
-                        coerce_uuid(x)
-                        for x in json_loads(ext[4])
-                    ],
-
-                    "emotional_snapshot": (
-                        json_loads(ext[5])
-                        if ext[5]
-                        else None
-                    ),
-
-                    "is_system_message": ext[6],
-
-                    "tool_call_id": ext[7],
-                }
-            )
-
-            return EpisodicMemory(**base_data)
-
-        # =================================================
-        # Working
-        # =================================================
-
-        elif row[2] == MemoryTypeEnum.WORKING.value:
-
-            ext = conn.execute(
-                """
-                SELECT *
-                FROM working_memories
-                WHERE memory_id = ?
-                """,
-                [str(memory_id)],
-            ).fetchone()
-
-            if ext is None:
-                raise MemoryNotFoundError(
-                    f"Working extension missing for: {memory_id}"
-                )
-
-            base_data.update(
-                {
-                    "session_id": coerce_uuid(ext[1]),
-
-                    "ttl_seconds": ext[2],
-
-                    "promoted_to": (
-                        coerce_uuid(ext[3])
-                        if ext[3]
-                        else None
-                    ),
-
-                    "scratch_data": json_loads(ext[4]),
-
-                    "expires_at": ext[5],
-                }
-            )
-
-            return WorkingMemory(**base_data)
-        
-        # =================================================
-        # Semantic
-        # =================================================
-
-        elif row[2] == MemoryTypeEnum.SEMANTIC.value:
-
-            ext = conn.execute(
-                """
-                SELECT *
-                FROM semantic_memories
-                WHERE memory_id = ?
-                """,
-                [str(memory_id)],
-            ).fetchone()
-
-            if ext is None:
-                raise MemoryNotFoundError(
-                    f"Semantic extension missing for: {memory_id}"
-                )
-
-            base_data.update(
-                {
-                    "entity": ext[1],
-
-                    "relation": ext[2],
-
-                    "object_value": ext[3],
-
-                    "confidence": ext[4],
-
-                    "entity_type": ext[5],
-
-                    "object_type": ext[6],
-
-                    "source_url": ext[7],
-
-                    "contradicted_by": [
-                        coerce_uuid(x)
-                        for x in (
-                            ext[8]
-                            if isinstance(ext[8], (list, np.ndarray))
-                            else json_loads(ext[8])
-                        )
-                    ],
-
-                    "promoted_from": (
-                        coerce_uuid(ext[9])
-                        if ext[9]
-                        else None
-                    ),
-                }
-            )
-
-            return SemanticMemory(**base_data)
-        
-        # =================================================
-        # Procedural
-        # =================================================
-
-        elif row[2] == MemoryTypeEnum.PROCEDURAL.value:
-
-            ext = conn.execute(
-                """
-                SELECT *
-                FROM procedural_memories
-                WHERE memory_id = ?
-                """,
-                [str(memory_id)],
-            ).fetchone()
-
-            if ext is None:
-                raise MemoryNotFoundError(
-                    f"Procedural extension missing for: {memory_id}"
-                )
-
-            base_data.update(
-                {
-                    "trigger_condition": ext[1],
-
-                    "steps": list(ext[2]) if isinstance(ext[2], (list, np.ndarray)) else json_loads(ext[2]),
-
-                    "success_count": ext[3],
-
-                    "failure_count": ext[4],
-
-                    "avg_execution_time_ms": ext[5],
-
-                    "abstracted_from": [
-                        coerce_uuid(x)
-                        for x in (
-                            ext[6] if isinstance(ext[6], (list, np.ndarray))
-                            else json_loads(ext[6])
-                        )
-                    ],
-
-                    "domain": ext[7],
-                }
-            )
-
-            return ProceduralMemory(**base_data)
-
-        return BaseMemory(**base_data)
-
-    def get_memory(
+    def get_memories_by_ids_sync(
         self,
-        memory_id: UUID,
-    ) -> BaseMemory:
-        
-        with self._connect() as conn:
-            return self._get_memory_with_conn(conn, memory_id)
-    
-    # ========================================================
-    # ACCESS METADATA
-    # ========================================================
-
-    def update_access_metadata(
-        self,
-        memory_id: UUID,
-    ) -> None:
-        
-        now = datetime.now(timezone.utc)
-
-        with self._connect() as conn:
-
-            conn.execute(
-                """
-                UPDATE memories
-                SET
-                    access_count = access_count + 1,
-                    last_accessed_at = ?,
-                    decay_anchor = ?
-                WHERE memory_id = ?
-                """,
-                [
-                    now,
-                    now,
-                    str(memory_id),
-                ],
-            )
-    
-    # ========================================================
-    # LIFECYCLE
-    # ========================================================
-
-    def apply_lifecycle_transition(
-        self,
-        memory_id: UUID,
-        new_state: LifecycleStateEnum,
-    ) -> None:
-        
-        legal = {
-            "ACTIVE": ["STALE"],
-            "STALE": ["ARCHIVED"],
-            "ARCHIVED": ["PRUNED"],
-            "PRUNED": [],
-        }
-
-        with self._connect() as conn:
-
-            row = conn.execute(
-                """
-                SELECT lifecycle_state
-                FROM memories
-                WHERE memory_id = ?
-                """,
-                [str(memory_id)],
-            ).fetchone()
-
-            if row is None:
-                raise MemoryNotFoundError(
-                    f"Memory not found: {memory_id}"
-                )
-
-            current = row[0]
-
-            if new_state.value not in legal[current]:
-                raise InvalidLifecycleTransitionError(
-                    f"Illegal transition "
-                    f"{current} -> {new_state.value}"
-                )
-
-            conn.execute(
-                """
-                UPDATE memories
-                SET lifecycle_state = ?
-                WHERE memory_id = ?
-                """,
-                [
-                    new_state.value,
-                    str(memory_id),
-                ],
-            )
-    
-    # ========================================================
-    # ACTIVE MEMORIES
-    # ========================================================
-
-    def get_active_memories(
-        self,
-        agent_id: str,
-        limit: int = 100,
+        memory_ids: list[UUID],
+        agent_id: str | None = None,
     ) -> list[BaseMemory]:
-        
-        with self._connect() as conn:
-
-            rows = conn.execute(
-                """
-                SELECT memory_id
-                FROM memories
-                WHERE
-                    agent_id = ?
-                    AND lifecycle_state = 'ACTIVE'
-                ORDER BY importance_score DESC
-                LIMIT ?
-                """,
-                [
-                    agent_id,
-                    limit,
-                ],
-            ).fetchall()
-
-        return [
-            self.get_memory(coerce_uuid(row[0]))
-            for row in rows
-        ]
+        if not memory_ids:
+            return []
+        placeholders = ", ".join(["?"] * len(memory_ids))
+        sql = f"{self._SELECT} WHERE m.memory_id IN ({placeholders})"
+        params: list[Any] = [str(m) for m in memory_ids]
+        if agent_id is not None:
+            sql += " AND m.agent_id = ?"
+            params.append(agent_id)
+        return [self._row_to_memory(r) for r in self._fetchall(sql, params)]
 
     async def get_memories_by_ids(
         self,
         *,
-        agent_id: str,
         memory_ids: list[UUID],
+        agent_id: str | None = None,
     ) -> list[BaseMemory]:
-        """
-        Batch fetch for retrieval engine.
-        """
+        """Batch fetch. agent_id=None returns memories written by any agent of this tenant."""
+        return await asyncio.to_thread(self.get_memories_by_ids_sync, memory_ids, agent_id)
 
+    def get_active_memories(self, agent_id: str | None = None, limit: int = 100) -> list[BaseMemory]:
+        sql = f"{self._SELECT} WHERE m.lifecycle_state = 'ACTIVE'"
+        params: list[Any] = []
+        if agent_id is not None:
+            sql += " AND m.agent_id = ?"
+            params.append(agent_id)
+        sql += " ORDER BY m.importance_score DESC LIMIT ?"
+        params.append(limit)
+        return [self._row_to_memory(r) for r in self._fetchall(sql, params)]
+
+    def searchable_texts(self) -> list[tuple[str, str, str, str]]:
+        """(memory_id, content, agent_id, memory_type) for every ACTIVE, searchable memory."""
+        return [
+            tuple(r)
+            for r in self._fetchall(
+                "SELECT memory_id, content, agent_id, memory_type FROM memories "
+                "WHERE lifecycle_state = 'ACTIVE' AND memory_type <> 'WORKING'"
+            )
+        ]
+
+    def iter_embeddings(self) -> Iterator[tuple[UUID, list[float], dict[str, Any]]]:
+        rows = self._fetchall(
+            "SELECT e.memory_id, e.vector, m.agent_id, m.memory_type, m.lifecycle_state "
+            "FROM embeddings e JOIN memories m ON m.memory_id = e.memory_id"
+        )
+        for r in rows:
+            yield coerce_uuid(r[0]), list(r[1]), {
+                "agent_id": r[2],
+                "memory_type": r[3],
+                "lifecycle_state": r[4],
+            }
+
+    def get_embeddings(self, memory_ids: list[UUID | str]) -> dict[str, list[float]]:
         if not memory_ids:
-            return []
+            return {}
+        placeholders = ", ".join(["?"] * len(memory_ids))
+        rows = self._fetchall(
+            f"SELECT memory_id, vector FROM embeddings WHERE memory_id IN ({placeholders})",
+            [str(m) for m in memory_ids],
+        )
+        return {r[0]: list(r[1]) for r in rows}
 
-        placeholders = ", ".join(
-            ["?"] * len(memory_ids)
+    def write_version(self) -> int:
+        """Changes whenever searchable content changes (used to invalidate caches)."""
+        row = self._fetchone(
+            "SELECT COUNT(*), COALESCE(SUM(hash(memory_id || lifecycle_state)), 0) FROM memories"
+        )
+        return hash((row[0], row[1]))
+
+    def counts(self) -> dict[str, int]:
+        row = self._fetchone(
+            "SELECT "
+            "(SELECT COUNT(*) FROM memories), "
+            "(SELECT COUNT(*) FROM memories WHERE lifecycle_state = 'ACTIVE' AND memory_type <> 'WORKING'), "
+            "(SELECT COUNT(*) FROM embeddings), "
+            "(SELECT COUNT(*) FROM facts), "
+            "(SELECT COUNT(*) FROM isolated_memories), "
+            "(SELECT COUNT(*) FROM documents), "
+            "(SELECT COUNT(*) FROM contradictions WHERE NOT resolved)"
+        )
+        keys = ["memories", "searchable", "embeddings", "facts", "hypotheses", "documents", "open_contradictions"]
+        return dict(zip(keys, (int(x) for x in row)))
+
+    def projection_exists(self, *, memory_id: UUID) -> bool:
+        return self._fetchone("SELECT 1 FROM memories WHERE memory_id = ?", [str(memory_id)]) is not None
+
+    def projection_count(self, *, agent_id: str | None = None) -> int:
+        if agent_id is None:
+            return int(self._fetchone("SELECT COUNT(*) FROM memories")[0])
+        return int(self._fetchone("SELECT COUNT(*) FROM memories WHERE agent_id = ?", [agent_id])[0])
+
+    # ---------------------------------------------------------
+    # access + lifecycle
+    # ---------------------------------------------------------
+
+    def update_access_metadata(self, memory_id: UUID | str) -> None:
+        now = _utc_naive(datetime.now(timezone.utc))
+        self._exec(
+            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ?, decay_anchor = ? "
+            "WHERE memory_id = ?",
+            [now, now, str(memory_id)],
         )
 
-        def _fetch_all():
-            with self._connect() as conn:
-                rows = conn.execute(
-                    f"""
-                    SELECT memory_id
-                    FROM memories
-                    WHERE agent_id = ?
-                      AND memory_id IN ({placeholders})
-                    """,
-                    [agent_id, *map(str, memory_ids)],
-                ).fetchall()
-                
-                return [self._get_memory_with_conn(conn, coerce_uuid(r[0])) for r in rows]
+    def touch_many(self, memory_ids: list[UUID]) -> None:
+        if not memory_ids:
+            return
+        now = _utc_naive(datetime.now(timezone.utc))
+        placeholders = ", ".join(["?"] * len(memory_ids))
+        self._exec(
+            "UPDATE memories SET access_count = access_count + 1, last_accessed_at = ? "
+            f"WHERE memory_id IN ({placeholders})",
+            [now, *[str(m) for m in memory_ids]],
+        )
 
-        return await asyncio.to_thread(_fetch_all)
-
-    def projection_exists(
-        self,
-        *,
-        memory_id: UUID,
-    ) -> bool:
-        """
-        Projection integrity check.
-        """
-
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT 1
-                FROM memories
-                WHERE memory_id = ?
-                LIMIT 1
-                """,
-                [str(memory_id)],
+    def apply_lifecycle_transition(self, memory_id: UUID | str, new_state: LifecycleStateEnum | str) -> None:
+        target = str(enum_value(new_state))
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT lifecycle_state FROM memories WHERE memory_id = ?", [str(memory_id)]
             ).fetchone()
+            if row is None:
+                raise MemoryNotFoundError(f"Memory not found: {memory_id}")
+            if target not in LEGAL_TRANSITIONS[row[0]]:
+                raise InvalidLifecycleTransitionError(f"Illegal transition {row[0]} -> {target}")
+            self._conn.execute(
+                "UPDATE memories SET lifecycle_state = ? WHERE memory_id = ?", [target, str(memory_id)]
+            )
 
-        return row is not None
+    # ---------------------------------------------------------
+    # facts
+    # ---------------------------------------------------------
 
-    def projection_count(
+    def facts(
         self,
         *,
-        agent_id: str,
-    ) -> int:
-        """
-        Projection count for integrity checks.
-        """
+        entity_key: str | None = None,
+        relation: str | None = None,
+        active_only: bool = True,
+    ) -> list[SemanticMemory]:
+        sql = (
+            f"{self._SELECT} JOIN facts f2 ON f2.memory_id = m.memory_id WHERE 1=1"
+        )
+        params: list[Any] = []
+        if entity_key is not None:
+            sql += " AND f2.entity_key = ?"
+            params.append(entity_key)
+        if relation is not None:
+            sql += " AND f2.relation = ?"
+            params.append(relation)
+        if active_only:
+            sql += " AND m.lifecycle_state = 'ACTIVE'"
+        sql += " ORDER BY m.created_at"
+        return [self._row_to_memory(r) for r in self._fetchall(sql, params)]  # type: ignore[misc]
 
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT COUNT(1)
-                FROM memories
-                WHERE agent_id = ?
-                """,
-                [agent_id],
-            ).fetchone()
+    def set_superseded_by(self, memory_id: UUID | str, superseded_by: UUID | str | None) -> None:
+        self._exec(
+            "UPDATE facts SET superseded_by = ? WHERE memory_id = ?",
+            [str(superseded_by) if superseded_by else None, str(memory_id)],
+        )
 
-        return int(row[0]) if row else 0
-    
-    def update_field(
-        self,
-        *,
-        memory_id: UUID | str,
-        field_name: str,
-        value: Any,
-    ) -> None:
-        
-        if field_name == "contradicted_by":
-            val_str = json.dumps([str(x) for x in value])
+    def update_field(self, *, memory_id: UUID | str, field_name: str, value: Any) -> None:
+        if field_name != "contradicted_by":
+            raise ValueError(f"update_field does not support {field_name!r}")
+        self._exec(
+            "UPDATE facts SET contradicted_by = ? WHERE memory_id = ?",
+            [json_dumps([str(x) for x in value]), str(memory_id)],
+        )
 
-            with self._connect() as conn:
-                conn.execute(
-                    """
-                    UPDATE semantic_memories
-                    SET contradicted_by = ?
-                    WHERE memory_id = ?
-                    """,
-                    [
-                        val_str,
-                        str(memory_id),
-                    ],
-                )
+    # ---------------------------------------------------------
+    # contradictions
+    # ---------------------------------------------------------
 
+    def insert_contradiction(self, event: dict[str, Any]) -> None:
+        self._exec(
+            "INSERT OR REPLACE INTO contradictions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                event["event_id"],
+                event["memory_id_a"],
+                event["memory_id_b"],
+                event["entity"],
+                event["relation"],
+                event["object_a"],
+                event["object_b"],
+                float(event["severity"]),
+                event["reason"],
+                bool(event.get("resolved", False)),
+                event.get("resolution"),
+                _utc_naive(datetime.now(timezone.utc)),
+            ],
+        )
+
+    def contradiction_exists(self, memory_id_a: str, memory_id_b: str) -> bool:
+        return (
+            self._fetchone(
+                "SELECT 1 FROM contradictions WHERE (memory_id_a = ? AND memory_id_b = ?) "
+                "OR (memory_id_a = ? AND memory_id_b = ?) LIMIT 1",
+                [memory_id_a, memory_id_b, memory_id_b, memory_id_a],
+            )
+            is not None
+        )
+
+    def list_contradictions(self, *, resolved: bool | None = False) -> list[dict[str, Any]]:
+        sql = (
+            "SELECT event_id, memory_id_a, memory_id_b, entity, relation, object_a, object_b, "
+            "severity, reason, resolved, resolution, created_at FROM contradictions"
+        )
+        params: list[Any] = []
+        if resolved is not None:
+            sql += " WHERE resolved = ?"
+            params.append(resolved)
+        sql += " ORDER BY severity DESC, created_at DESC"
+        keys = [
+            "event_id", "memory_id_a", "memory_id_b", "entity", "relation", "object_a",
+            "object_b", "severity", "reason", "resolved", "resolution", "created_at",
+        ]
+        out = []
+        for row in self._fetchall(sql, params):
+            item = dict(zip(keys, row))
+            item["created_at"] = _utc_aware(item["created_at"])
+            out.append(item)
+        return out
+
+    def get_contradiction(self, event_id: str) -> dict[str, Any] | None:
+        for item in self.list_contradictions(resolved=None):
+            if item["event_id"] == event_id:
+                return item
+        return None
+
+    def resolve_contradiction(self, event_id: str, resolution: str) -> None:
+        self._exec(
+            "UPDATE contradictions SET resolved = TRUE, resolution = ? WHERE event_id = ?",
+            [resolution, event_id],
+        )
+
+    # ---------------------------------------------------------
+    # hypotheses (firewall)
+    # ---------------------------------------------------------
+
+    def list_isolated(self) -> list[BaseMemory]:
+        rows = self._fetchall("SELECT memory_type, payload FROM isolated_memories ORDER BY created_at")
+        return [MEMORY_CLASSES.get(r[0], BaseMemory).model_validate(json_loads(r[1])) for r in rows]
+
+    def get_isolated(self, memory_id: UUID | str) -> BaseMemory:
+        row = self._fetchone(
+            "SELECT memory_type, payload FROM isolated_memories WHERE memory_id = ?", [str(memory_id)]
+        )
+        if row is None:
+            raise MemoryNotFoundError(f"Hypothesis not found: {memory_id}")
+        return MEMORY_CLASSES.get(row[0], BaseMemory).model_validate(json_loads(row[1]))
+
+    def delete_isolated(self, memory_id: UUID | str) -> None:
+        self._exec("DELETE FROM isolated_memories WHERE memory_id = ?", [str(memory_id)])

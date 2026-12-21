@@ -11,8 +11,9 @@ DEFAULT_RRF_K: int = getattr(config, "rrf_k", 60)
 
 # Default channel weights for hybrid fusion
 DEFAULT_CHANNEL_WEIGHTS: Dict[str, float] = {
-    "vector": getattr(config, "vector_weight", 0.7),
-    "graph": getattr(config, "graph_weight", 0.3),
+    "vector": config.vector_weight,
+    "lexical": config.lexical_weight,
+    "graph": config.graph_weight,
 }
 
 
