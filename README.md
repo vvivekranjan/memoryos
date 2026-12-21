@@ -1,136 +1,138 @@
 # AIMemoryOS
 
-A powerful, modular, multi-store memory layer for conversational agents and LLM applications. 
+A long-term memory layer for AI agents. Each tenant (company) gets its own isolated memory of documents, conversations, structured facts and procedures. Agents can search that memory with citations, check a requirement against it, and see which stored facts contradict each other.
 
-AIMemoryOS combines vector retrieval, graph knowledge bases, and highly-durable structured storage to give your AI agents a robust, scalable long-term memory that you can plug and play directly into your own applications.
+It is built to be the memory behind an AI decision-maker, so it favours being correct and auditable over being clever:
+
+- Every retrieved passage carries its source, and every fact links back to the text it came from.
+- AI-generated conclusions are held behind a firewall until a human approves them.
+- Conflicting facts are flagged for a human, never silently overwritten.
 
 ## Features
 
-- **Multi-Store Architecture**: Coordinated state across SQLite (append-only events), DuckDB (canonical relational state), FAISS (vector similarity), and FalkorDB (graph relationships).
-- **Advanced Ingestion**: End-to-end pipeline with preprocessing, PII stripping, SHA-256 deduplication, and semantic chunking.
-- **Rich Retrieval**: Context assembly from multiple sources, reranking, and trace scoring.
-- **Coordinated Pruning**: Safely `forget()` memories with guaranteed cleanup across all storage backends without violating relational integrity.
-- **Snapshotting**: Take portable, verified SQLite backups of your system's event history instantly.
-- **Hallucination Firewall**: Isolate "hypothesized" or "imagined" memories to separate tables so they don't pollute your agent's ground-truth recall.
-
----
+- **Per-tenant isolation**: each tenant has its own database, vector index and event log in its own folder (`<data_dir>/tenants/<tenant_id>/`). One tenant's data cannot appear in another tenant's results.
+- **Hybrid retrieval**:
+  - Vector search (sentence-transformers + FAISS) and BM25 keyword search, which finds exact names, invoice numbers and amounts, merged with reciprocal-rank fusion.
+  - Optional graph expansion (FalkorDB).
+  - A cross-encoder re-ranker that produces a calibrated relevance score (0–1); `min_relevance` drops weak matches.
+- **Structured facts**: `add_fact()` stores facts as (entity, relation, value). With an LLM configured, facts are also extracted from ingested documents.
+  - Each extracted fact must quote its source verbatim, or it is dropped.
+  - A fact whose value does not appear in its quote becomes a hypothesis that awaits human approval.
+  - Values are normalised, so "$5,000" and "USD 5000" are the same fact.
+- **Contradiction detection**: a new fact is compared with existing facts.
+  - A conflict is recorded when a single-valued relation (price, deadline, headcount) gets a different value for an overlapping period.
+  - Multi-valued relations (skills, services) and values valid in different periods are not conflicts.
+  - A human resolves each conflict with `resolve_contradiction()`.
+- **`check(requirement)`**: gathers evidence, including both sides of any open dispute, and asks the LLM to judge using only that evidence.
+  - Returns `supported`, `partially_supported`, `contradicted`, `no_evidence` or `needs_review`, with cited memories and gaps.
+  - Invented citations are discarded.
+  - A "supported" verdict that rests on disputed facts is downgraded to `needs_review`.
+- **Hallucination firewall**: hypothesised or imagined memories (for example an AI's own assessment) are stored apart and never retrieved until `approve_hypothesis()`.
+- **Durable storage**:
+  - DuckDB is the source of truth, embeddings included.
+  - The FAISS index is a persisted cache that rebuilds itself from DuckDB if it is missing or out of date.
+  - Every change is written to an append-only SQLite event log; `snapshot()` exports it.
+- **Ingestion**:
+  - File types: text, PDF, Word, PowerPoint, Markdown, CSV and JSON.
+  - Document-level deduplication.
+  - Paragraph- and sentence-aware chunking with exact source offsets.
+  - Optional PII redaction (`AIMEMORYOS_PII_MODE=redact`).
+  - An ingest is all-or-nothing.
 
 ## Installation
 
-> [!IMPORTANT]
-> **Python Version Requirement**: AIMemoryOS depends on heavy AI libraries (like SpaCy, NumPy, and PyTorch) that require pre-compiled C++ binaries. You **must** use a stable Python version (**Python 3.10, 3.11, or 3.12**) to install this package successfully. Pre-release or cutting-edge versions (like Python 3.13+) will fail to compile.
+Python 3.12 is required.
 
-AIMemoryOS relies on powerful machine learning models under the hood. Make sure you have at least 2GB of free disk space before installing, as it will download heavy dependencies like PyTorch, FAISS, and HuggingFace Transformers.
-
-### Step-by-step Installation
-
-**Step 1: Create a safe virtual environment**  
-We highly recommend using a virtual environment strictly locked to a stable Python version. We suggest using [uv](https://docs.astral.sh/uv/) for incredibly fast and foolproof environment isolation:
 ```bash
-# Create a Python 3.12 virtual environment
 uv venv --python 3.12
+uv pip install -e ".[dev]"
 ```
 
-**Step 2: Activate the environment**
-- **Windows (PowerShell)**: `.\.venv\Scripts\activate`
-- **Mac/Linux**: `source .venv/bin/activate`
+The embedding model (`all-mpnet-base-v2`) and the re-ranker (`cross-encoder/ms-marco-MiniLM-L-6-v2`) are downloaded from Hugging Face the first time they are used.
 
-**Step 3: Install AIMemoryOS**  
-Install the SDK directly from PyPI into your isolated environment:
-```bash
-uv pip install aimemoryos
-```
-*(If you are using standard `pip`, simply run `python -m pip install aimemoryos` instead).*
-
-**Step 4: Download the SpaCy language model weights**  
-The `aimemoryos` package will automatically install the `spacy` library for you. However, you must explicitly download the actual **English NLP model weights** (which pip cannot bundle) used for entity extraction:
-
-```bash
-# If using uv:
-uv run python -m spacy download en_core_web_sm
-
-# If using standard python:
-python -m spacy download en_core_web_sm
-```
-
----
-
-## Quickstart (Plug & Play)
-
-The easiest way to integrate AIMemoryOS into your codebase is by using the `Memory` facade. Simply import it into your application and start saving/retrieving knowledge.
+## Quickstart
 
 ```python
 import asyncio
-from pathlib import Path
-from aimemoryos import Memory
+from aimemoryos.agents.memory_client import MemoryClient
 
-async def run():
-    # Initialize the high-level memory facade
-    memory = Memory()
+async def main():
+    memory = MemoryClient(tenant_id="acme", agent_id="sales-agent")
 
-    # 1. Ingest information into the memory pipeline
-    print("Ingesting memory...")
-    await memory.save(
-        document_id="doc_001",
-        content="My favorite programming language is Python and I love pizza."
-    )
+    # Documents and files
+    await memory.ingest(content="A standard website build costs $5,000 and takes 4 weeks.", title="Price list")
+    await memory.ingest_file(path="capabilities.pdf")
 
-    # 2. Retrieve relevant context based on semantic similarity
-    print("Retrieving context...")
-    results = await memory.retrieve(
-        query="What foods do I like?",
-        top_k=5,
-        score_threshold=0.2
-    )
-    
-    # Results include the content, metadata, and relevance score
-    for r in results:
-        print(f"[{r['score']:.2f}] {r['metadata']['content']}")
+    # Structured facts (conflicts are detected automatically)
+    await memory.add_fact(entity="Website build", relation="price", value="$5,000", source="Price list 2026")
+    result = await memory.add_fact(entity="Website build", relation="price", value="$8,000", source="Old proposal")
+    print(result.contradictions)            # -> one contradiction, severity 1.0
 
-    # 3. Forget a memory across all stores (DuckDB, FAISS, Graph, SQLite)
-    if results:
-        memory_id = results[0]["metadata"]["memory_id"]
-        await memory.forget(memory_id=memory_id)
-    
-    # 4. Take a verifiable snapshot of the entire event history
-    await memory.snapshot(output_path=Path("backups/memory_snapshot.sqlite"))
+    # Search with citations
+    found = await memory.retrieve(query="How much is a website?", min_relevance=0.35)
+    print(found.context.text)               # [Memory 1 | id=... | source=Price list, part 1 | relevance=0.91] ...
 
-if __name__ == "__main__":
-    asyncio.run(run())
+    # Can we meet this requirement? (needs an LLM key)
+    verdict = await memory.check("Build a website for under $6,000 within 5 weeks")
+    print(verdict.verdict, verdict.supporting, verdict.gaps)
+
+    # Human decisions
+    for c in memory.list_contradictions():
+        memory.resolve_contradiction(event_id=c["event_id"], keep="a", resolved_by="ops@acme.com")
+
+    memory.close()
+
+asyncio.run(main())
 ```
 
----
+Running many tenants in one service:
+
+```python
+from aimemoryos.core.runtime import TenantRegistry
+registry = TenantRegistry()                 # shares the embedding model across tenants
+client = MemoryClient(runtime=registry.get("acme"))
+```
 
 ## Configuration
 
-By default, runtime databases and indexes are stored in the `.aimemoryos/` folder at the root of the installed package. You can easily override this globally if you want your data saved elsewhere:
+Settings are read from `AIMEMORYOS_<NAME>` environment variables. The main ones:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `AIMEMORYOS_DATA_DIR` | `~/.aimemoryos` | Where tenant data is stored |
+| `OPENROUTER_API_KEY` | (unset) | Enables fact extraction and LLM judgement in `check()` |
+| `AIMEMORYOS_LLM_MODEL` | `anthropic/claude-sonnet-5.5` | OpenRouter model id |
+| `AIMEMORYOS_RERANK_ENABLED` | `true` | Cross-encoder re-ranking |
+| `AIMEMORYOS_EVIDENCE_MIN_RELEVANCE` | `0.35` | Minimum relevance for evidence in `check()` |
+| `AIMEMORYOS_GRAPH_ENABLED` | `true` | Use FalkorDB if reachable (optional) |
+| `AIMEMORYOS_PII_MODE` | `off` | `redact` masks emails, phones, card numbers, SSNs |
+| `AIMEMORYOS_EMBEDDING_MODEL` | `all-mpnet-base-v2` | Changing it needs a new data dir |
+
+Without an API key, everything except fact extraction and LLM judgement still works. `check()` then returns the evidence with the verdict `needs_review`.
+
+## Project layout
+
+- `agents/`: `MemoryClient` (the SDK), context builder and sessions.
+- `core/`: configuration, and `runtime.py`, which builds one tenant's stores, plus `TenantRegistry`.
+- `ingestion/`: file extraction, preprocessing, deduplication, chunking and the pipeline.
+- `retrieval/`: vector, keyword (BM25) and graph retrieval, fusion, re-ranking and context assembly.
+- `facts/`: fact extraction, value normalisation and the fact service.
+- `reasoning/`: `check()`, which judges a requirement against stored evidence.
+- `graph/`: FalkorDB ontology, traversal and contradiction detection.
+- `storage/`: DuckDB, FAISS, the SQLite event log, the hallucination firewall and the orchestrator.
+- `llm/`: the OpenRouter client (any object with `complete_json()` can replace it).
+
+## Upgrading from 0.2
+
+Version 0.3 changes the storage layout.
+- Data now lives in per-tenant folders under `~/.aimemoryos` instead of inside the package folder.
+- The DuckDB schema changed.
+- Existing 0.2 data is not migrated: re-ingest your source documents.
+
+## Development
 
 ```bash
-export AIMEMORYOS_DATA_DIR="/path/to/custom/data"
-```
-
----
-
-## Architecture / Project Layout
-
-For those interested in extending the SDK or contributing, the folder architecture is maintained as follows:
-
-- `agents/`: SDK-facing components. Contains `MemoryClient`, which is the primary unified interface to the ecosystem.
-- `main.py`: A lightweight, backwards-compatible wrapper around `MemoryClient` for immediate plug-and-play.
-- `core/runtime.py`: The composition root. Handles dependency injection, configuration, and instantiating storage/retrieval services.
-- `ingestion/`: Text preprocessing, SHA deduplication, routing, and chunking boundaries.
-- `retrieval/`: Similarity search, vector reranking, and `ContextBuilder` logic.
-- `storage/`: Highly durable persistence backends (`duckdb_store.py`, `faiss_store.py`, `sqlite_log.py`) and the `orchestrator.py`.
-- `vector/`: Embedding generation (`sentence-transformers`) and model management.
-- `graph/`: FalkorDB ontology and schema definitions.
-
-## Contributing
-
-We welcome contributions! To set up for local development:
-
-```bash
-git clone https://github.com/your-org/aimemoryos.git
-cd aimemoryos
-pip install -e .
 pytest -q
 ```
+
+The tests run offline: they use a small fake embedder and do not need FalkorDB or an API key.
