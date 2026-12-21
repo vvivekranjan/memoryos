@@ -1,58 +1,38 @@
 from __future__ import annotations
 
-import sys
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Protocol
-from uuid import UUID
-from pathlib import Path
+from typing import Any, Optional, Protocol
+from uuid import UUID, uuid4
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-from aimemoryos.core.exceptions import (
-    FirewallViolationError,
-    ReplayRebuildError,
-)
+from aimemoryos.core.exceptions import MemoryNotFoundError
+from aimemoryos.graph.ontology import FalkorDBStore
 from aimemoryos.memory.models import (
-    BaseMemory,
     BaseEvent,
+    BaseMemory,
+    EventTypeEnum,
+    IngestionPayload,
     LifecycleStateEnum,
     LifecycleTransitionPayload,
     MemoryTypeEnum,
-    TriggerEnum,
-    IngestionPayload,
-    RetrievalPayload,
     ProvenanceEnum,
-    EventTypeEnum,
+    RetrievalPayload,
+    TriggerEnum,
 )
-from aimemoryos.storage.duckdb_store import DuckDBStore, MemoryNotFoundError
+from aimemoryos.storage.duckdb_store import DuckDBStore, enum_value
 from aimemoryos.storage.faiss_store import FAISSStore
-from aimemoryos.storage.sqlite_log import SQLiteEventLog
-from aimemoryos.graph.ontology import FalkorDBStore
 from aimemoryos.storage.hallucination_firewall import HallucinationFirewall
+from aimemoryos.storage.sqlite_log import SQLiteEventLog
 
 logger = logging.getLogger(__name__)
 
+
 class EventLog(Protocol):
-    def log_ingestion(self, *, agent_id: str, payload: IngestionPayload) -> BaseEvent:
-        ...
+    def log_ingestion(self, *, agent_id: str, payload: IngestionPayload) -> BaseEvent: ...
+    def log_retrieval(self, *, agent_id: str, payload: RetrievalPayload) -> BaseEvent: ...
+    def log_lifecycle_transition(self, *, agent_id: str, payload: LifecycleTransitionPayload) -> BaseEvent: ...
 
-    def log_retrieval(self, *, agent_id: str, payload: RetrievalPayload) -> BaseEvent:
-        ...
-
-    def log_feedback(self, *, agent_id: str, payload) -> BaseEvent:
-        ...
-
-    def log_lifecycle_transition(
-        self,
-        *,
-        agent_id: str,
-        payload: LifecycleTransitionPayload,
-    ) -> BaseEvent:
-        ...
 
 @dataclass(slots=True)
 class TransactionResult:
@@ -60,25 +40,22 @@ class TransactionResult:
     txn_id: Optional[str] = None
     rollback_performed: bool = False
     error: Optional[str] = None
+    isolated: bool = False
 
 
 class StorageOrchestrator:
     """
-    Single write coordinator for all cross-store operations.
+    Single write coordinator for all cross-store operations of one tenant.
 
-    DEPENDENCY INJECTION CONTRACT:
-      - ONLY inject fully initialised instances.
-      - NEVER inject classes or None for required stores.
-      - graph_store is Optional — its absence is acceptable degraded operation.
-        When absent, graph writes are silently skipped (not an error).
+    WRITE ORDER: SQLite event log -> DuckDB (memory + embedding, one
+    transaction) -> FAISS -> FalkorDB (best effort).
 
-    WRITE ORDER:
-      SQLite → DuckDB → FAISS → FalkorDB (best-effort)
+    If a later step fails, earlier DuckDB writes are compensated (deleted) so
+    the stores never disagree about which memories exist. The SQLite log is
+    append-only and records the attempt either way.
 
-    FIREWALL:
-      IMAGINED and HYPOTHESISED memories are routed to isolated tables.
-      Standard memories table writes with these provenance tags raise
-      FirewallViolationError — this is enforced here and CANNOT be bypassed.
+    FAISS changes are held in memory until flush(); callers flush once per
+    batch (the pipeline flushes once per document).
     """
 
     def __init__(
@@ -86,226 +63,142 @@ class StorageOrchestrator:
         *,
         duckdb_store: DuckDBStore,
         faiss_store: FAISSStore,
-        sqlite_log: SQLiteEventLog,
+        sqlite_log: SQLiteEventLog | EventLog,
         graph_store: Optional[FalkorDBStore] = None,
+        embedding_model: str = "unknown",
     ) -> None:
         self.duckdb = duckdb_store
         self.faiss = faiss_store
         self.event_log = sqlite_log
         self.graph = graph_store
+        self.embedding_model = embedding_model
         self.firewall = HallucinationFirewall(self.duckdb)
 
     # ------------------------------------------------------------------
-    # WorkingMemory guards
+    # guards
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _should_index_in_faiss(memory: BaseMemory) -> bool:
-        """
-        WorkingMemory MUST NOT be written to FAISS unless
-        promoted_to is set. Unpromoted working memories are invisible to all
-        retrievers except session_manager direct lookup.
-        """
-        if memory.memory_type == MemoryTypeEnum.WORKING:
+    def _should_index(memory: BaseMemory) -> bool:
+        """Unpromoted WorkingMemory is session scratch and never searchable."""
+        if enum_value(memory.memory_type) == MemoryTypeEnum.WORKING.value:
             return getattr(memory, "promoted_to", None) is not None
         return True
 
+    # Backwards-compatible name
+    _should_index_in_faiss = _should_index
+
     @staticmethod
     def _enforce_working_memory_expiry(memory: BaseMemory) -> None:
-        """
-        expires_at must equal created_at + timedelta(seconds=ttl_seconds).
-        Enforced at write time by the orchestrator.
-        """
-        if memory.memory_type != MemoryTypeEnum.WORKING:
+        if enum_value(memory.memory_type) != MemoryTypeEnum.WORKING.value:
             return
         ttl = getattr(memory, "ttl_seconds", None)
         expires_at = getattr(memory, "expires_at", None)
         if ttl is None or expires_at is None:
             return
         expected = memory.created_at + timedelta(seconds=ttl)
-        # Allow 1-second tolerance for float precision.
-        delta = abs((expires_at - expected).total_seconds())
-        if delta > 1.0:
+        if abs((expires_at - expected).total_seconds()) > 1.0:
             raise ValueError(
-                f"Violated: WorkingMemory expires_at={expires_at!r} "
-                f"does not equal created_at + ttl_seconds ({expected!r}). "
-                f"delta={delta:.3f}s memory_id={memory.memory_id}"
+                f"WorkingMemory expires_at={expires_at!r} must equal created_at + ttl_seconds ({expected!r})"
             )
 
     # ------------------------------------------------------------------
-    # Primary ingestion entrypoint
+    # ingestion
     # ------------------------------------------------------------------
 
     async def ingest_memory(
         self,
         memory: BaseMemory,
-        embedding: list[float],
+        embedding: list[float] | None,
     ) -> TransactionResult:
-        """
-        Ingest a memory across all four stores in required write order.
+        # 1. Firewall: hypotheses never enter the fact store.
+        if self.firewall.enforce_ingestion_routing(memory):
+            logger.info("orchestrator | memory %s routed to isolated store", memory.memory_id)
+            return TransactionResult(success=True, error="Routed to isolated store", isolated=True)
 
-        Write order:
-          1. Firewall check          — hard reject before any I/O
-          2. Working memory guard    — expiry validation
-          3. SQLite event log        — MUST succeed; abort if it fails
-          4. DuckDB state write      — memory document
-          5. FAISS vector index      — skip for unpromoted WorkingMemory
-          6. FalkorDB graph write    — best-effort; divergence logged
-
-        If step 3 (SQLite) fails, steps 4-6 are NOT executed (INV-RC-001).
-        If step 4 (DuckDB) fails, a failure TransactionResult is returned;
-          the SQLite event is NOT rolled back (SQLite is append-only by
-          design; partial-write detection is handled by integrity_checker.py
-          via CS-003).
-        If step 5 (FAISS) fails, a failure result is returned; CS-001
-          requires ACTIVE memories to have vectors.
-        Step 6 failures are logged at WARNING and do not fail the transaction.
-        """
-        # ---- Guard: firewall ----
-        try:
-            routed_to_isolation = self.firewall.enforce_ingestion_routing(memory)
-            if routed_to_isolation:
-                logger.info(
-                    "storage.orchestrator | memory routed to isolated store "
-                    "memory_id={} provenance={}",
-                    memory.memory_id,
-                    getattr(memory, "provenance", "?"),
-                )
-                return TransactionResult(success=True, rollback_performed=False, error="Routed to isolated store")
-        except Exception as exc:
-            logger.error(
-                "storage.orchestrator | firewall routing error "
-                "memory_id={} error={}",
-                memory.memory_id, exc,
-            )
-            raise  # Must not be caught and continued.
-
-        # ---- Guard: WorkingMemory expiry ----
+        # 2. Working memory expiry invariant.
         try:
             self._enforce_working_memory_expiry(memory)
         except ValueError as exc:
-            logger.error(
-                "storage.orchestrator | INV-WM-002 violation | "
-                "memory_id={} | error={}", memory.memory_id, exc,
-            )
             return TransactionResult(success=False, error=str(exc))
 
-        # ---- Step 1: SQLite event log (MUST succeed first) ----
-        #If SQLite write fails, DuckDB MUST NOT proceed.
+        index_it = self._should_index(memory)
+        if index_it and embedding is None:
+            return TransactionResult(success=False, error="An embedding is required for searchable memories")
+
+        # 3. Event log first: if it fails nothing else is written.
         try:
             self.event_log.log_ingestion(
                 agent_id=memory.agent_id,
                 payload=IngestionPayload(
                     memory_id=memory.memory_id,
-                    memory_type=memory.memory_type.value,
+                    memory_type=enum_value(memory.memory_type),
                     sha256=memory.sha256,
                     chunks_created=1,
-                    modality=memory.modality.value,
+                    modality=enum_value(memory.modality),
                     pipeline_stages_ms={},
                     entity_count=0,
                     relation_count=0,
-                    provenance=str(
-                        getattr(memory, "provenance", ProvenanceEnum.OBSERVED)
-                        if not hasattr(getattr(memory, "provenance", None), "value")
-                        else memory.provenance.value
-                    ),
+                    provenance=str(enum_value(memory.provenance)),
                 ),
             )
         except Exception as exc:
-            # SQLite failed → abort; DuckDB must not be written.
-            logger.error(
-                "storage.orchestrator | SQLite event log write failed — "
-                "aborting ingestion (INV-RC-001) | memory_id={} | error={}",
-                memory.memory_id, exc,
-            )
+            logger.error("orchestrator | event log write failed, aborting | memory_id=%s | %s", memory.memory_id, exc)
             return TransactionResult(success=False, error=f"SQLite write failed: {exc}")
 
-        # ---- Step 2: DuckDB state write ----
+        # 4. DuckDB: memory + embedding atomically.
         try:
-            self.duckdb.insert_memory(memory)
+            self.duckdb.insert_memory(
+                memory,
+                embedding=list(embedding) if (index_it and embedding is not None) else None,
+                embedding_model=self.embedding_model,
+            )
         except Exception as exc:
-            logger.exception(
-                "storage.orchestrator | DuckDB write failed | memory_id={}",
-                memory.memory_id,
-            )
-            # SQLite event is already written (append-only)
-            # the missing DuckDB record on the next integrity check.
-            return TransactionResult(
-                success=False,
-                rollback_performed=False,
-                error=f"DuckDB write failed: {exc}",
-            )
+            logger.exception("orchestrator | DuckDB write failed | memory_id=%s", memory.memory_id)
+            return TransactionResult(success=False, error=f"DuckDB write failed: {exc}")
 
-        # ---- Step 3: FAISS vector index ----
-        # Every ACTIVE memory MUST have a corresponding vector.
-        # Skip unpromoted WorkingMemory.
-        if self._should_index_in_faiss(memory):
+        # 5. FAISS. On failure, compensate so DuckDB never holds an unsearchable memory.
+        if index_it:
             try:
                 self.faiss.add_embedding(
                     embedding=embedding,
                     memory_id=memory.memory_id,
                     agent_id=memory.agent_id,
-                    memory_type=memory.memory_type,
-                    metadata={
-                        "memory_id": str(memory.memory_id),
-                        "agent_id": memory.agent_id,
-                        "memory_type": memory.memory_type.value,
-                    },
+                    memory_type=enum_value(memory.memory_type),
+                    lifecycle_state=enum_value(memory.lifecycle_state),
                 )
             except Exception as exc:
-                # FAISS failure: integrity violation.
-                # DuckDB is written but FAISS is missing → log as error.
-                # Do not silently swallow; return failure so pipeline can retry.
-                logger.error(
-                    "storage.orchestrator | FAISS write failed (CS-001 risk) — "
-                    "DuckDB written but vector missing | memory_id={} | error={}",
-                    memory.memory_id, exc,
-                )
-                return TransactionResult(
-                    success=False,
-                    rollback_performed=False,
-                    error=f"FAISS write failed: {exc}",
-                )
+                logger.error("orchestrator | FAISS write failed, rolling back | memory_id=%s | %s", memory.memory_id, exc)
+                try:
+                    self.duckdb.delete_memory(memory.memory_id)
+                    rolled_back = True
+                except Exception:
+                    logger.exception("orchestrator | compensation failed | memory_id=%s", memory.memory_id)
+                    rolled_back = False
+                return TransactionResult(success=False, rollback_performed=rolled_back, error=f"FAISS write failed: {exc}")
 
-        # ---- Step 4: FalkorDB graph write (best-effort) ----
-        # Failures logged at WARNING; do not fail the transaction.
-        # Graph divergence from DuckDB is detected by integrity_checker.py.
+        # 6. Graph: best effort.
         if self.graph is not None:
             await self._graph_write_memory(memory)
             await self._graph_write_edges(memory)
 
         return TransactionResult(success=True)
 
+    def flush(self) -> None:
+        """Persist pending vector-index changes to disk."""
+        self.faiss.persist_if_dirty()
+
     async def _graph_write_memory(self, memory: BaseMemory) -> None:
-        """Write memory node to FalkorDB (best-effort)."""
-        if not hasattr(self.graph, "save_memory"):
-            return
         try:
             await self.graph.save_memory(memory)
         except Exception as exc:
-            logger.warning(
-                "storage.orchestrator | graph node write failed (best-effort) — "
-                "DuckDB and FAISS remain consistent | memory_id={} | error={}",
-                memory.memory_id, exc,
-            )
+            logger.warning("orchestrator | graph node write failed (best effort) | memory_id=%s | %s", memory.memory_id, exc)
 
     async def _graph_write_edges(self, memory: BaseMemory) -> None:
-        """
-        Write REFERENCES edges to FalkorDB for any related memory IDs found
-        on the memory object (source_ids, referenced_memory_ids).
-
-        REFERENCES rel table links EpisodicMemory cross-references.
-        Best-effort; edge write failures do not fail the transaction.
-        """
-        if not hasattr(self.graph, "save_edge"):
-            return
-
-        related_ids: list[UUID] = []
+        related: list[UUID] = []
         for field_name in ("source_ids", "referenced_memory_ids"):
-            values = getattr(memory, field_name, None) or []
-            related_ids.extend(values)
-
-        for related_id in related_ids:
+            related.extend(getattr(memory, field_name, None) or [])
+        for related_id in related:
             try:
                 await self.graph.save_edge(
                     from_id=str(memory.memory_id),
@@ -314,191 +207,197 @@ class StorageOrchestrator:
                     rel_table="RELATES",
                 )
             except Exception as exc:
-                logger.warning(
-                    "storage.orchestrator | graph edge write failed (best-effort) | "
-                    "from={} to={} | error={}",
-                    memory.memory_id, related_id, exc,
-                )
+                logger.warning("orchestrator | graph edge write failed | %s -> %s | %s", memory.memory_id, related_id, exc)
 
     # ------------------------------------------------------------------
-    # Retrieval
+    # reads
     # ------------------------------------------------------------------
 
     def retrieve_memory(self, memory_id: UUID) -> BaseMemory:
-        """
-        Retrieve a memory by ID and update access metadata.
-
-        Retrieval is logged to SQLite (RETRIEVE event) AFTER the DuckDB
-        read, because the log payload requires the pre-update importance
-        score. This is the one exception to SQLite-first order: retrieval
-        is idempotent and the event log is not used to replay retrieval
-        state, only ingestion/lifecycle events.
-
-        access_count update is logged with post-update value.
-        """
         memory = self.duckdb.get_memory(memory_id)
         self.duckdb.update_access_metadata(memory_id)
-
-        if self.event_log is not None:
-            try:
-                self.event_log.log_retrieval(
-                    agent_id=memory.agent_id,
-                    payload=RetrievalPayload(
-                        memory_id=memory.memory_id,
-                        importance_before=memory.importance_score,
-                        importance_after=memory.importance_score,
-                        access_count_after=memory.access_count + 1,
-                        retrieval_score=1.0,
-                    ),
-                )
-            except Exception as exc:
-                # Retrieval event log failure is non-fatal; the DuckDB update
-                # already succeeded. Log at WARNING — replay correctness for
-                # retrieval events is lower-stakes than ingestion events.
-                logger.warning(
-                    "storage.orchestrator | retrieval event log failed "
-                    "(non-fatal) | memory_id={} | error={}",
-                    memory_id, exc,
-                )
-
+        try:
+            self.event_log.log_retrieval(
+                agent_id=memory.agent_id,
+                payload=RetrievalPayload(
+                    memory_id=memory.memory_id,
+                    importance_before=memory.importance_score,
+                    importance_after=memory.importance_score,
+                    access_count_after=memory.access_count + 1,
+                    retrieval_score=1.0,
+                ),
+            )
+        except Exception as exc:
+            logger.warning("orchestrator | retrieval event log failed (non-fatal) | %s | %s", memory_id, exc)
         return self.duckdb.get_memory(memory_id)
 
     # ------------------------------------------------------------------
-    # Lifecycle transitions
+    # lifecycle
     # ------------------------------------------------------------------
 
     def transition_lifecycle(
         self,
         memory_id: UUID,
         new_state: LifecycleStateEnum,
+        trigger: TriggerEnum = TriggerEnum.MANUAL,
     ) -> None:
-        """
-        Apply a lifecycle state transition.
-
-        Write order:
-          1. SQLite lifecycle transition event (MUST succeed)
-          2. DuckDB lifecycle state update
-
-        PRUNED is a terminal state — transitions out of
-        PRUNED are rejected here.
-        """
         memory = self.duckdb.get_memory(memory_id)
         old_state = memory.lifecycle_state
+        if enum_value(old_state) == LifecycleStateEnum.PRUNED.value:
+            raise ValueError(f"PRUNED is terminal; transition to {new_state!r} rejected for {memory_id}")
 
-        # Guard: PRUNED is terminal.
-        if (
-            old_state == LifecycleStateEnum.PRUNED
-            or (hasattr(old_state, "value") and old_state.value == "PRUNED")
-        ):
-            raise ValueError(
-                f"INV-LC-001: PRUNED is a terminal state. "
-                f"Transition to {new_state!r} rejected for memory_id={memory_id}"
-            )
+        self.event_log.log_lifecycle_transition(
+            agent_id=memory.agent_id,
+            payload=LifecycleTransitionPayload(
+                memory_id=memory.memory_id,
+                old_state=old_state,
+                new_state=new_state,
+                trigger=trigger,
+                importance_at_transition=memory.importance_score,
+            ),
+        )
+        self.duckdb.apply_lifecycle_transition(memory_id, new_state)
+        if self.faiss.contains(memory_id):
+            self.faiss.update_lifecycle_state(memory_id=memory_id, new_state=new_state)
+            self.flush()
 
-        # Step 1 & 2 in a try/except block to handle partial failures
-        try:
-            if self.event_log is not None:
-                self.event_log.log_lifecycle_transition(
-                    agent_id=memory.agent_id,
-                    payload=LifecycleTransitionPayload(
-                        memory_id=memory.memory_id,
-                        old_state=old_state,
-                        new_state=new_state,
-                        trigger=TriggerEnum.MANUAL,
-                        importance_at_transition=memory.importance_score,
-                    ),
-                )
-
-            # Step 2: DuckDB state update.
-            self.duckdb.apply_lifecycle_transition(memory_id, new_state)
-
-        except Exception as exc:
-            logger.error("Partial failure during lifecycle transition for memory %s: %s", memory_id, exc)
-            raise RuntimeError(f"Partial failure during lifecycle transition: {exc}") from exc
+    # ------------------------------------------------------------------
+    # forget
+    # ------------------------------------------------------------------
 
     async def forget_memory(self, memory_id: UUID) -> TransactionResult:
-        """
-        Coordinated multi-store deletion across SQLite, DuckDB, FAISS, and FalkorDB.
-        """
+        """Deletes a memory (or hypothesis) from every store."""
         try:
             memory = self.duckdb.get_memory(memory_id)
         except MemoryNotFoundError:
-            return TransactionResult(
-                success=False,
-                rollback_performed=False,
-                error=f"Memory {memory_id} not found"
-            )
+            try:
+                memory = self.duckdb.get_isolated(memory_id)
+            except MemoryNotFoundError:
+                return TransactionResult(success=False, error=f"Memory {memory_id} not found")
 
-        # Step 1: Append a PRUNED event to SQLite (INV-RC-001)
         try:
             self.event_log.append_event(
                 event_type=EventTypeEnum.MEMORY_PRUNED,
                 agent_id=memory.agent_id,
-                payload={"memory_id": str(memory_id)}
+                payload={"memory_id": str(memory_id)},
             )
         except Exception as exc:
-            return TransactionResult(
-                success=False,
-                rollback_performed=False,
-                error=f"SQLite event log failure: {exc}"
-            )
+            return TransactionResult(success=False, error=f"SQLite event log failure: {exc}")
 
-        # Step 2: Delete from DuckDB
-        try:
-            self.duckdb.delete_memory(memory_id)
-        except Exception as exc:
-            logger.error("storage.orchestrator | duckdb deletion failed | memory_id=%s | error=%s", memory_id, exc)
-            return TransactionResult(
-                success=False,
-                rollback_performed=False,
-                error=f"DuckDB deletion failed: {exc}"
-            )
-
-        # Step 3: Delete from FAISS
+        # Vector first: if this fails the memory is still fully present (consistent).
         try:
             self.faiss.remove_embedding(memory_id=memory_id)
         except Exception as exc:
-            logger.warning("storage.orchestrator | faiss deletion failed | memory_id=%s | error=%s", memory_id, exc)
+            return TransactionResult(success=False, error=f"FAISS deletion failed: {exc}")
 
-        # Step 4: Delete from FalkorDB
+        try:
+            self.duckdb.delete_memory(memory_id)
+        except Exception as exc:
+            logger.error("orchestrator | DuckDB deletion failed after FAISS removal | %s | %s", memory_id, exc)
+            return TransactionResult(success=False, error=f"DuckDB deletion failed: {exc}")
+
+        self.flush()
+
         if self.graph is not None:
             try:
                 await self.graph.delete_memory(str(memory_id))
             except Exception as exc:
-                logger.warning("storage.orchestrator | graph deletion failed | memory_id=%s | error=%s", memory_id, exc)
+                logger.warning("orchestrator | graph deletion failed | %s | %s", memory_id, exc)
 
         return TransactionResult(success=True)
 
     # ------------------------------------------------------------------
-    # Replay rebuild (disaster recovery stub)
+    # hypotheses (human approval)
     # ------------------------------------------------------------------
 
-    def replay_rebuild(self, agent_id: str) -> TransactionResult:
-        """
-        Reconstruct DuckDB state from the immutable SQLite event log.
-
-        Disaster recovery primitive. Full implementation is intentionally
-        deferred to replay/reconstructor.py to preserve architecture
-        boundaries. This method exists as an orchestration
-        placeholder with the correct exception contract.
-        """
-        return TransactionResult(success=False, error="Not implemented")
-
-    # ------------------------------------------------------------------
-    # Health probe
-    # ------------------------------------------------------------------
-
-    def healthcheck(self) -> dict:
-        """
-        Basic orchestrator health probe.
-
-        Returns per-subsystem health status. In production this should
-        be extended with actual connectivity checks per store.
-        """
-        return {
-            "sqlite": "healthy",
-            "duckdb_store": "healthy",
-            "faiss_store": "healthy",
-            "graph_store": "healthy" if self.graph is not None else "not_configured",
-            "orchestrator": "healthy",
+    async def approve_hypothesis(
+        self,
+        memory_id: UUID,
+        *,
+        approved_by: str,
+        embedding: list[float],
+    ) -> BaseMemory:
+        """Promote an isolated hypothesis into the fact store after human approval."""
+        hypothesis = self.duckdb.get_isolated(memory_id)
+        data = hypothesis.model_dump()
+        data["memory_id"] = uuid4()
+        data["provenance"] = ProvenanceEnum.RECEIVED_TRUSTED
+        data["provenance_confidence"] = 1.0
+        data["source_ids"] = [*hypothesis.source_ids, hypothesis.memory_id]
+        data["metadata"] = {
+            **(hypothesis.metadata or {}),
+            "approved_by": approved_by,
+            "approved_at": datetime.now(timezone.utc).isoformat(),
+            "promoted_from_hypothesis": str(hypothesis.memory_id),
         }
+        if "promoted_from" in type(hypothesis).model_fields:
+            data["promoted_from"] = hypothesis.memory_id
+        promoted = type(hypothesis).model_validate(data)
+
+        result = await self.ingest_memory(promoted, embedding)
+        if not result.success:
+            raise RuntimeError(f"Approval failed: {result.error}")
+        self.duckdb.delete_isolated(memory_id)
+        self.flush()
+        return promoted
+
+    def reject_hypothesis(self, memory_id: UUID, *, rejected_by: str, reason: str = "") -> None:
+        hypothesis = self.duckdb.get_isolated(memory_id)
+        self.event_log.append_event(
+            event_type=EventTypeEnum.MEMORY_PRUNED,
+            agent_id=hypothesis.agent_id,
+            payload={"memory_id": str(memory_id), "rejected_by": rejected_by, "reason": reason},
+        )
+        self.duckdb.delete_isolated(memory_id)
+
+    # ------------------------------------------------------------------
+    # vector index maintenance
+    # ------------------------------------------------------------------
+
+    def rebuild_vector_index(self) -> int:
+        """Rebuild FAISS exactly from the embeddings stored in DuckDB."""
+        count = self.faiss.rebuild(self.duckdb.iter_embeddings())
+        logger.info("orchestrator | vector index rebuilt with %d vectors", count)
+        return count
+
+    def reconcile(self) -> dict[str, Any]:
+        """Make sure every stored embedding is in the index and nothing else is. Rebuilds on mismatch."""
+        stored = {str(mid) for mid, _, _ in self.duckdb.iter_embeddings()}
+        indexed = self.faiss.ids()
+        if stored == indexed:
+            return {"rebuilt": False, "vectors": len(indexed)}
+        logger.warning(
+            "orchestrator | vector index out of sync (db=%d index=%d), rebuilding", len(stored), len(indexed)
+        )
+        return {"rebuilt": True, "vectors": self.rebuild_vector_index()}
+
+    # ------------------------------------------------------------------
+    # health
+    # ------------------------------------------------------------------
+
+    def healthcheck(self) -> dict[str, Any]:
+        status: dict[str, Any] = {}
+        try:
+            status["duckdb"] = "healthy" if self.duckdb.ping() else "unhealthy"
+        except Exception as exc:
+            status["duckdb"] = f"unhealthy: {exc}"
+        try:
+            counts = self.duckdb.counts()
+            stats = self.faiss.stats()
+            in_sync = counts["embeddings"] == stats["total_vectors"]
+            status["faiss"] = "healthy" if in_sync else "out_of_sync"
+            status["counts"] = {**counts, "vectors": stats["total_vectors"]}
+        except Exception as exc:
+            status["faiss"] = f"unhealthy: {exc}"
+        try:
+            self.event_log.conn.execute("SELECT 1")
+            status["event_log"] = "healthy"
+        except Exception as exc:
+            status["event_log"] = f"unhealthy: {exc}"
+        if self.graph is None:
+            status["graph"] = "not_configured"
+        else:
+            status["graph"] = "healthy" if getattr(self.graph, "_initialised", False) else "unavailable"
+        core = ("duckdb", "faiss", "event_log")
+        status["status"] = "healthy" if all(status.get(k) == "healthy" for k in core) else "unhealthy"
+        return status

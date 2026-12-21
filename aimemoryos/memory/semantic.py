@@ -55,13 +55,6 @@ class SemanticMemory(BaseMemory):
     @field_validator("confidence")
     @classmethod
     def validate_confidence(cls, value: float) -> float:
-        if value is None:
-            return value
-
-        if value < -1.0:
-            return -1.0
-
-        if value > 1.0:
-            return 1.0
-
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("confidence must be between 0.0 and 1.0")
         return value

@@ -21,3 +21,4 @@ data/
 # Test-generated files
 .tmp/
 .tmp-check/
+.aimemoryos/

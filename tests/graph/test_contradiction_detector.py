@@ -56,10 +56,39 @@ def test_is_active():
 
 
 def test_contradiction_score():
-    # max confidence 0.9 -> score 0.1
-    assert _contradiction_score(0.9, 0.5) == pytest.approx(0.1)
-    # max confidence 0.6 -> score 0.4
-    assert _contradiction_score(0.6, 0.4) == pytest.approx(0.4)
+    # Severity is high only when BOTH facts are confident.
+    assert _contradiction_score(0.9, 0.5) == pytest.approx(0.5)
+    assert _contradiction_score(1.0, 1.0) == pytest.approx(1.0)
+    assert _contradiction_score(1.0, 0.1) == pytest.approx(0.1)
+
+
+def test_confident_facts_conflict_is_flagged():
+    # Regression: two fully confident facts used to score 0 and were never flagged.
+    a = make_semantic_memory("Acme", "price", "$5000", confidence=1.0)
+    b = make_semantic_memory("Acme", "price", "$8000", confidence=1.0)
+    found = _find_contradictions([a, b])
+    assert len(found) == 1
+    assert found[0].score == pytest.approx(1.0)
+
+
+def test_equivalent_values_do_not_conflict():
+    a = make_semantic_memory("Acme Inc.", "price", "$5,000")
+    b = make_semantic_memory("ACME", "Price", "USD 5000")
+    assert _find_contradictions([a, b]) == []
+
+
+def test_multi_valued_relations_do_not_conflict():
+    a = make_semantic_memory("Dana", "has_skill", "Python")
+    b = make_semantic_memory("Dana", "has_skill", "Java")
+    assert _find_contradictions([a, b]) == []
+
+
+def test_non_overlapping_periods_do_not_conflict():
+    a = make_semantic_memory("Website build", "price", "$5000")
+    a.metadata = {"valid_from": "2025-01-01", "valid_to": "2025-12-31"}
+    b = make_semantic_memory("Website build", "price", "$6000")
+    b.metadata = {"valid_from": "2026-01-01"}
+    assert _find_contradictions([a, b]) == []
 
 
 def test_find_contradictions_pair():
@@ -118,6 +147,7 @@ def test_detect_and_flag_orchestration():
         graph_store.graph.query = AsyncMock()
 
         duckdb_store = MagicMock()
+        duckdb_store.contradiction_exists.return_value = False
         mem1 = make_semantic_memory("User", "LIVES_IN", "London", confidence=0.9)
         mem2 = make_semantic_memory("User", "LIVES_IN", "Berlin", confidence=0.7)
         duckdb_store.get_memory.return_value = mem2
@@ -144,6 +174,7 @@ def test_detect_for_cluster_and_flag_correction():
         graph_store.graph.query = AsyncMock()
 
         duckdb_store = MagicMock()
+        duckdb_store.contradiction_exists.return_value = False
         mem1 = make_semantic_memory("Python", "TYPING", "Dynamic", confidence=0.95)
         mem1.memory_type = "SEMANTIC"
         mem2 = make_semantic_memory("Python", "TYPING", "Static", confidence=0.40)

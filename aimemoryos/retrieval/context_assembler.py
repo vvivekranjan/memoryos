@@ -8,24 +8,10 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from aimemoryos.retrieval.engine import MemoryResult, RetrievalTrace
 
+
 @dataclass(slots=True)
 class ContextBlock:
-    """
-    Final prompt-ready retrieval payload.
-
-    This is the structured output passed to:
-    - SDK
-    - orchestration layer
-    - prompt builder
-    - LLM adapters
-
-    IMPORTANT:
-    ContextBlock is deterministic.
-
-    No retrieval logic.
-    No storage calls.
-    No embedding calls.
-    """
+    """Prompt-ready retrieval payload. Deterministic; no retrieval or storage calls."""
 
     query: str
     memories: list["ContextMemory"]
@@ -33,11 +19,10 @@ class ContextBlock:
     token_estimate: int
     retrieval_summary: dict
 
+
 @dataclass(slots=True)
 class ContextMemory:
-    """
-    Prompt-ready memory representation.
-    """
+    """Prompt-ready memory with the citation an AI needs to reference it."""
 
     memory_id: str
     content: str
@@ -45,23 +30,28 @@ class ContextMemory:
     importance_score: float
     created_at: str
     trace: "RetrievalTrace" | None = None
+    source: str | None = None
+    relevance: float | None = None
+    provenance: str | None = None
+
+
+def describe_source(memory: Any) -> str | None:
+    """Human-readable citation: 'Price list 2026.pdf, part 3'."""
+    meta = getattr(memory, "metadata", None) or {}
+    label = meta.get("title") or meta.get("source") or meta.get("document_id")
+    if not label:
+        return None
+    chunk = meta.get("chunk_index")
+    return f"{label}, part {int(chunk) + 1}" if isinstance(chunk, int) else str(label)
+
 
 class ContextAssembler:
     """
     Pure transformation layer.
 
-    Responsibilities:
-    - deterministic ordering
-    - prompt-safe formatting
-    - ContextBlock construction
-    - RetrievalTrace attachment
-    - token estimation
-
-    Does NOT:
-    - retrieve memories
-    - perform ANN search
-    - perform fusion
-    - access storage
+    assemble() keeps the ranking produced by the retrieval engine (which is
+    already calibrated) and only removes near-duplicate passages, which
+    happen when overlapping chunks or re-uploaded files say the same thing.
     """
 
     def assemble(
@@ -71,125 +61,20 @@ class ContextAssembler:
         results: list["MemoryResult"],
         include_trace: bool = True,
     ) -> list["MemoryResult"]:
-
-        if not results:
-            return []
-
-        query_lower = query.lower().strip()
-        scored: list[tuple[float, MemoryResult]] = []
-        seen_contents: set[str] = set()
-
+        seen: set[str] = set()
+        ordered: list[MemoryResult] = []
         for result in results:
-
-            memory = result.memory
-            content = memory.content.strip()
-            normalized = content.lower()
-
-            # Duplicate Suppression
-            fingerprint = normalized[:200]
-
-            if fingerprint in seen_contents:
+            fingerprint = " ".join(result.memory.content.lower().split())[:200]
+            if fingerprint in seen:
                 continue
-
-            seen_contents.add(fingerprint)
-
-            # Base Semantic Code
-            semantic_score = (
-                result.trace.final_score
-                if result.trace
-                else 0.0
-            )
-
-            importance_boost = memory.importance_score * 0.15
-            overlap_boost = 0.0
-
-            if query_lower:
-
-                query_tokens = {
-                    token
-                    for token
-                    in query_lower.split()
-                    if len(token) > 2
-                }
-
-                content_tokens = set(normalized.split())
-                overlap = len(
-                    query_tokens
-                    & content_tokens
-                )
-
-                overlap_boost = overlap * 0.03
-
-            recency_boost = 0.0
-
-            if memory.last_accessed_at is not None:
-
-                last_accessed_at = self._ensure_utc_datetime(
-                    memory.last_accessed_at
-                )
-
-                age_seconds = (
-                    (
-                        datetime.now(
-                            timezone.utc
-                        )
-                        - last_accessed_at
-                    ).total_seconds()
-                )
-
-                recency_boost = max(
-                    0.0,
-                    0.10
-                    - (
-                        age_seconds
-                        / 86400
-                    )
-                    * 0.01,
-                )
-
-            final_score = (
-                semantic_score
-                + importance_boost
-                + overlap_boost
-                + recency_boost
-            )
-
-            scored.append(
-                (
-                    final_score,
-                    result,
-                )
-            )
-
-        ordered = [
-            result
-            for _, result
-            in sorted(
-                scored,
-                key=lambda x: x[0],
-                reverse=True,
-            )
-        ]
-
-        if not include_trace:
-
-            return [
-                replace(
-                    result,
-                    trace=None,
-                )
-                for result
-                in ordered
-            ]
-
+            seen.add(fingerprint)
+            ordered.append(result if include_trace else replace(result, trace=None))
         return ordered
 
     @staticmethod
-    def _enum_value(value) -> str:
-        if isinstance(value, Enum):
-            return value.value
-        return str(value)
-    
+    def _enum_value(value: Any) -> str:
+        return value.value if isinstance(value, Enum) else str(value)
+
     def build_context_block(
         self,
         *,
@@ -198,113 +83,59 @@ class ContextAssembler:
         max_memories: int = 10,
         include_trace: bool = True,
     ) -> ContextBlock:
-        """
-        Converts retrieval results into
-        prompt-ready ContextBlock.
+        assembled = self.assemble(query=query, results=results, include_trace=include_trace)[:max_memories]
 
-        Used by:
-        - SDK
-        - Prompt builders
-        - Agent runtime
-        """
-
-        assembled = self.assemble(
-            query=query,
-            results=results,
-            include_trace=include_trace,
-        )
-
-        assembled = assembled[:max_memories]
         context_memories: list[ContextMemory] = []
-        combined_parts: list[str] = []
-
+        parts: list[str] = []
         for index, result in enumerate(assembled, start=1):
-
             memory = result.memory
-            block = (
-                f"[Memory {index}]\n"
-                f"Type: {self._enum_value(memory.memory_type)}\n"
-                f"Importance: "
-                f"{memory.importance_score:.2f}\n"
-                f"Content:\n"
-                f"{memory.content.strip()}"
+            trace = result.trace
+            source = describe_source(memory)
+            relevance = getattr(trace, "relevance", None) if trace is not None else None
+            header = f"[Memory {index} | id={memory.memory_id}"
+            if source:
+                header += f" | source={source}"
+            if relevance is not None:
+                header += f" | relevance={relevance:.2f}"
+            header += "]"
+            parts.append(f"{header}\n{memory.content.strip()}")
+            context_memories.append(
+                ContextMemory(
+                    memory_id=str(memory.memory_id),
+                    content=memory.content,
+                    memory_type=self._enum_value(memory.memory_type),
+                    importance_score=memory.importance_score,
+                    created_at=memory.created_at.isoformat(),
+                    trace=trace if include_trace else None,
+                    source=source,
+                    relevance=relevance,
+                    provenance=self._enum_value(memory.provenance),
+                )
             )
 
-            combined_parts.append(block)
-            context_memory = ContextMemory(
-                memory_id=str(memory.memory_id),
-                content=memory.content,
-                memory_type=self._enum_value(memory.memory_type),
-                importance_score=memory.importance_score,
-                created_at=memory.created_at.isoformat(),
-                trace=result.trace
-                if include_trace
-                else None,
-            )
-
-            context_memories.append(context_memory)
-        
-        combined_context = "\n\n".join(combined_parts)
-        token_estimate = (self._estimate_tokens(combined_context))
-
-        retrieval_summary = {
-            "query": query,
-            "results_count": len(context_memories),
-            "token_estimate": token_estimate,
-            "retrievers_used": self._extract_retrievers(assembled),
-        }
-
+        combined = "\n\n".join(parts)
+        token_estimate = self._estimate_tokens(combined)
+        retrievers: set[str] = set()
+        for r in assembled:
+            if r.trace is not None:
+                retrievers.update(r.trace.retrieved_by)
         return ContextBlock(
             query=query,
             memories=context_memories,
-            combined_context=combined_context,
+            combined_context=combined,
             token_estimate=token_estimate,
-            retrieval_summary=retrieval_summary,
+            retrieval_summary={
+                "query": query,
+                "results_count": len(context_memories),
+                "token_estimate": token_estimate,
+                "retrievers_used": sorted(retrievers),
+            },
         )
 
     @staticmethod
     def _ensure_utc_datetime(value: datetime) -> datetime:
-        """Coerce naive timestamps from DuckDB into UTC-aware datetimes."""
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-
-        return value.astimezone(timezone.utc)
-    
     @staticmethod
-    def _estimate_tokens(
-        text: str
-    ) -> int:
-        """
-        Lightweight token estimation.
-
-        Approximation:
-        1 token ~= 4 chars
-        """
-
-        if not text:
-            return 0
-
-        return max(
-            1,
-            int(len(text) / 4),
-        )
-    
-    @staticmethod
-    def _extract_retrievers(
-        results: list["MemoryResult"],
-    ) -> list[str]:
-        
-        retrievers: set[str] = set()
-
-        for result in results:
-
-            if result.trace is None:
-                continue
-
-            retrievers.update(
-                result.trace.retrieved_by
-            )
-
-        return sorted(retrievers)
-
+    def _estimate_tokens(text: str) -> int:
+        return max(1, int(len(text) / 4)) if text else 0

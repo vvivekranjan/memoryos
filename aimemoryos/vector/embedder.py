@@ -5,9 +5,10 @@ from typing import List
 
 import numpy as np
 import asyncio
+import threading
 
 from aimemoryos.core.interfaces import Embedder as BaseEmbedder
-from aimemoryos.core.config import MemoryConfig
+from aimemoryos.core.config import MemoryConfig, config
 from aimemoryos.utils.logger import get_logger
 
 DEFAULT_DIMENSION = MemoryConfig.default_dimension
@@ -37,24 +38,37 @@ class Embedder(BaseEmbedder):
     - embedding batching
     """
 
-    def __init__(self, model_name: str = MemoryConfig.embedding_model):
-        self.model_name = model_name
+    def __init__(self, model_name: str | None = None, dimension: int | None = None):
+        # Read the live config so AIMEMORYOS_EMBEDDING_MODEL is honoured.
+        self.model_name = model_name or config.embedding_model
         self.model = None
-        self.embedding_dimension = MemoryConfig.default_dimension
+        self.embedding_dimension = int(dimension or config.default_dimension)
+        self._load_lock = threading.Lock()
         self._logger = get_logger(__name__, subsystem="vector.embedder")
         # defer heavy model loading until needed
-    
-    def _load_model(self):
-        """Load the Sentence Transformer Model"""
 
+    def _load_model(self):
+        """Load the Sentence Transformer Model (once, thread-safe)."""
+
+        with self._load_lock:
+            if self.model is not None:
+                return
+            self._load_model_unlocked()
+
+    def _load_model_unlocked(self):
         try:
             self._logger.info("loading model", extra={"model_name": self.model_name})
-            self.model = SentenceTransformer(self.model_name)
-            try:
-                dimension = self.model.get_embedding_dimension()
-            except Exception:
-                dimension = getattr(self.model, "get_embedding_dimension", lambda: MemoryConfig.default_dimension)()
-            self.embedding_dimension = int(dimension)
+            model = SentenceTransformer(self.model_name)
+            getter = getattr(model, "get_sentence_embedding_dimension", None) or getattr(
+                model, "get_embedding_dimension"
+            )
+            dimension = int(getter())
+            if dimension != self.embedding_dimension:
+                raise EmbeddingDimensionError(
+                    f"Model {self.model_name} produces {dimension}-dim vectors but the index expects "
+                    f"{self.embedding_dimension}. Set AIMEMORYOS_DEFAULT_DIMENSION={dimension} and use a new data dir."
+                )
+            self.model = model
             self._logger.info("model loaded", extra={"embedding_dimension": self.embedding_dimension})
         except Exception as e:
             self._logger.exception("error loading model", extra={"model_name": self.model_name})
@@ -73,16 +87,18 @@ class Embedder(BaseEmbedder):
         for text in texts:
             self._validate_text(text)
 
-        if not self.model:
-            # Lazy-load the model on first use
-            try:
-                self._load_model()
-            except Exception as exc:
-                raise ValueError("Model not available") from exc
+        if self.model is None:
+            # Lazy-load on first use, off the event loop (it takes seconds).
+            await asyncio.to_thread(self._load_model)
 
         # Offload the blocking model.encode call to a thread.
         vectors = await asyncio.to_thread(
-            self.model.encode, texts, convert_to_numpy=True
+            self.model.encode,
+            texts,
+            convert_to_numpy=True,
+            normalize_embeddings=True,
+            batch_size=32,
+            show_progress_bar=False,
         )
 
         arr = np.asarray(vectors, dtype=np.float32)
